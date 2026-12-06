@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import unicodedata
@@ -1896,6 +1897,8 @@ QFrame#header QPushButton:disabled { color: rgba(255,255,255,0.40);
     border-color: rgba(255,255,255,0.14); background: transparent; }
 
 /* avviso Calibre aperto */
+QFrame#bannerBox { background: #fff4e5; border: 1px solid #f5c77e; border-radius: 8px; }
+QFrame#bannerBox QLabel#banner { background: transparent; border: none; padding: 2px; }
 QLabel#banner {
     background: #fff4e5; color: #8a4b00; border: 1px solid #f5c77e;
     border-radius: 8px; padding: 9px 12px; font-weight: 600;
@@ -2286,10 +2289,20 @@ class MainWindow(QMainWindow):
         lay.setSpacing(10)
         outer.addWidget(body, 1)
         self.undo_stack = []
+        self.banner_box = QFrame()
+        self.banner_box.setObjectName('bannerBox')
+        bl = QHBoxLayout(self.banner_box)
+        bl.setContentsMargins(12, 6, 8, 6)
         self.banner = QLabel()
         self.banner.setObjectName('banner')
         self.banner.setWordWrap(True)
-        lay.addWidget(self.banner)
+        bl.addWidget(self.banner, 1)
+        b = QPushButton('Chiudi Calibre')
+        b.setObjectName('primary')
+        b.clicked.connect(self.close_calibre)
+        bl.addWidget(b)
+        lay.addWidget(self.banner_box)
+        self.banner_box.hide()
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tags_tab = ItemsTab(self, 'tags')
@@ -2360,18 +2373,73 @@ class MainWindow(QMainWindow):
         running = self.calibre_blocks()
         if running == self._gui_open:
             return
+        was_open = self._gui_open is True
         self._gui_open = running
         if running:
-            self.banner.setText('⚠  Calibre è aperto: modifiche bloccate (sola consultazione). '
-                                'Chiudi Calibre e premi «Ricarica» per modificare.')
-            self.banner.show()
+            self.banner.setText('⚠  Calibre è aperto sulla stessa libreria: modifiche bloccate '
+                                '(sola consultazione). Chiudi Calibre per poter modificare.')
+            self.banner_box.show()
         else:
-            self.banner.hide()
+            self.banner_box.hide()
+            if was_open and self.lib:
+                # Calibre è stato chiuso: rileggo la libreria, potrebbe essere cambiata
+                QTimer.singleShot(0, lambda: self.open_library(self.lib.path))
         ok = not running and self.lib is not None
         for t in (self.tags_tab, self.authors_tab, self.books_tab, self.clean_tab,
                   self.nat_tab):
             t.set_writable(ok)
         self.update_undo_button()
+
+    def check_at_startup(self):
+        if not self.calibre_blocks():
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle('Calibre è aperto')
+        box.setText('<b>Calibre è aperto sulla stessa libreria.</b>')
+        box.setInformativeText(
+            'Per modificare tag e autori Calibre va chiuso: se i due programmi lavorano '
+            'insieme sullo stesso database, le modifiche potrebbero perdersi o rovinarlo.\n\n'
+            'Vuoi chiudere Calibre adesso?')
+        close_btn = box.addButton('Chiudi Calibre', QMessageBox.ButtonRole.AcceptRole)
+        close_btn.setObjectName('primary')
+        box.addButton('Continua in sola consultazione', QMessageBox.ButtonRole.RejectRole)
+        quit_btn = box.addButton('Esci', QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(close_btn)
+        box.exec()
+        if box.clickedButton() is close_btn:
+            self.close_calibre()
+        elif box.clickedButton() is quit_btn:
+            QTimer.singleShot(0, self.close)
+
+    def close_calibre(self):
+        """Chiede a Calibre di chiudersi (come dal suo menu) e aspetta che finisca."""
+        exe = shutil.which('calibre') or '/opt/calibre/calibre'
+        try:
+            subprocess.Popen([exe, '--shutdown-running-calibre'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            QMessageBox.warning(self, 'Calibre', f'Non riesco a chiudere Calibre: {e}\n'
+                                'Chiudilo tu dal suo menu.')
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.statusBar().showMessage('Chiusura di Calibre in corso…')
+        deadline = time.time() + 25
+        try:
+            while time.time() < deadline and calibre_gui_running():
+                QApplication.processEvents()
+                time.sleep(0.2)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if calibre_gui_running():
+            QMessageBox.warning(
+                self, 'Calibre ancora aperto',
+                'Calibre non si è chiuso (forse ha lavori in corso o una finestra aperta).\n'
+                'Chiudilo tu: l\'app se ne accorge da sola entro pochi secondi.')
+            self.statusBar().clearMessage()
+            return
+        self.statusBar().showMessage('Calibre chiuso: ora puoi modificare la libreria.', 8000)
+        self.check_calibre()
 
     def update_undo_button(self):
         ok = bool(self.undo_stack) and self.lib is not None and not self._gui_open
@@ -2540,6 +2608,7 @@ def main(argv):
         app.setWindowIcon(QIcon(icon_path))
     w = MainWindow(path)
     w.show()
+    QTimer.singleShot(400, w.check_at_startup)
     return app.exec()
 
 
