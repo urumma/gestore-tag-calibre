@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -43,6 +44,14 @@ COUNTRY_LABELS_FILE = os.path.join(CONFIG_DIR, 'nomi_nazioni_wikidata.json')
 UNDO_FILE = os.path.join(DATA_DIR, 'annulla.json')
 LOG_FILE = os.path.join(DATA_DIR, 'registro.txt')
 MAX_UNDO = 30
+# Copia completa della libreria (libri + database) sul disco del PC
+LIBRARY_BACKUP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  'backup-libreria')
+LIBRARY_BACKUP_DAYS = 10
+# Cartelle/file di Calibre che non servono nella copia (si ricreano da soli)
+BACKUP_SKIP = {'.caltrash', 'full-text-search.db', 'full-text-search.db-wal',
+               'full-text-search.db-shm', 'metadata.db-wal', 'metadata.db-shm',
+               'metadata.db-journal'}
 MAX_BACKUPS = 30
 USER_AGENT = 'GestoreTagCalibre/1.1 (strumento personale per Calibre)'
 # Funzione chiamata quando il server chiede di aspettare (impostata dall'interfaccia).
@@ -580,6 +589,146 @@ def needs_lookup(info):
     if info is None:
         return True
     return info.get('v', 1) < 2 and not is_good(info)
+
+
+# ---------------------------------------------------------------- copia della libreria
+
+def library_backup_dest(lib_path):
+    return os.path.join(LIBRARY_BACKUP_DIR, os.path.basename(os.path.normpath(lib_path)))
+
+
+def library_backup_info(lib_path):
+    return load_json(os.path.join(library_backup_dest(lib_path), 'ultimo-backup.json'), {})
+
+
+def library_backup_due(lib_path):
+    last = library_backup_info(lib_path).get('quando')
+    if not last:
+        return True
+    try:
+        return (datetime.now() - datetime.fromisoformat(last)).days >= LIBRARY_BACKUP_DAYS
+    except ValueError:
+        return True
+
+
+def _source_files(src):
+    out = {}
+    for root, dirs, files in os.walk(src):
+        dirs[:] = [d for d in dirs if d not in BACKUP_SKIP]
+        for f in files:
+            if f in BACKUP_SKIP:
+                continue
+            full = os.path.join(root, f)
+            out[os.path.relpath(full, src)] = full
+    return out
+
+
+class LibraryBackupWorker(QThread):
+    """Copia la libreria in LIBRARY_BACKUP_DIR aggiornando la copia precedente:
+    copia solo i file nuovi o cambiati e toglie quelli che non ci sono più.
+    Se la libreria sembra danneggiata o quasi vuota non tocca la copia buona."""
+    progress = pyqtSignal(int, int)
+    done = pyqtSignal(bool, str)
+
+    def __init__(self, src, force=False):
+        super().__init__()
+        self.src = src
+        self.dest = library_backup_dest(src)
+        self.force = force          # ignora il controllo «troppi libri in meno»
+        self.too_few = False
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        try:
+            self.done.emit(*self._run())
+        except Exception as e:
+            self.done.emit(False, f'Backup non riuscito: {e}')
+
+    def _check_db(self, path):
+        con = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+        try:
+            ok = con.execute('PRAGMA quick_check').fetchone()[0] == 'ok'
+            books = con.execute('SELECT COUNT(*) FROM books').fetchone()[0]
+        except sqlite3.DatabaseError:
+            return False, 0
+        finally:
+            con.close()
+        return ok, books
+
+    def _run(self):
+        src_db = os.path.join(self.src, 'metadata.db')
+        if not os.path.exists(src_db):
+            return False, 'Backup non fatto: metadata.db non trovato nella libreria.'
+        ok, books = self._check_db(src_db)
+        if not ok:
+            return False, ('Backup non fatto: il database della libreria sembra danneggiato. '
+                           'La copia precedente è stata lasciata com\'era.')
+        prev = load_json(os.path.join(self.dest, 'ultimo-backup.json'), {})
+        if not self.force and prev.get('libri') and books < prev['libri'] * 0.8:
+            self.too_few = True
+            return False, (f'Backup non fatto: la libreria ora ha {books} libri, la copia '
+                           f"ne ha {prev['libri']}. Se non li hai tolti tu, controlla la "
+                           'libreria su Drive: la copia buona è stata lasciata com\'era.')
+        os.makedirs(self.dest, exist_ok=True)
+        files = _source_files(self.src)
+        files.pop('metadata.db', None)
+        old = {os.path.relpath(os.path.join(r, f), self.dest)
+               for r, _, fs in os.walk(self.dest) for f in fs}
+        old -= {'metadata.db', 'metadata.db.precedente', 'ultimo-backup.json'}
+        total, copied, size = len(files) + 1, 0, 0
+        for n, (rel, full) in enumerate(sorted(files.items()), 1):
+            if self._stop:
+                return False, 'Backup interrotto: verrà completato la prossima volta.'
+            target = os.path.join(self.dest, rel)
+            st = os.stat(full)
+            size += st.st_size
+            try:
+                tst = os.stat(target)
+                same = tst.st_size == st.st_size and int(tst.st_mtime) == int(st.st_mtime)
+            except OSError:
+                same = False
+            if not same:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copy2(full, target + '.tmp')
+                os.replace(target + '.tmp', target)
+                copied += 1
+            if n % 50 == 0:
+                self.progress.emit(n, total)
+        # file tolti dalla libreria: li tolgo anche dalla copia
+        removed = 0
+        for rel in old - set(files):
+            try:
+                os.remove(os.path.join(self.dest, rel))
+                removed += 1
+            except OSError:
+                pass
+        for root, dirs, fs in os.walk(self.dest, topdown=False):
+            if root != self.dest and not os.listdir(root):
+                os.rmdir(root)
+        # database: copia coerente con l'API di sqlite; tengo anche la versione precedente
+        db = os.path.join(self.dest, 'metadata.db')
+        if os.path.exists(db):
+            os.replace(db, db + '.precedente')
+        s_con = sqlite3.connect(f'file:{src_db}?mode=ro', uri=True)
+        d_con = sqlite3.connect(db + '.tmp')
+        try:
+            s_con.backup(d_con)
+        finally:
+            d_con.close()
+            s_con.close()
+        os.replace(db + '.tmp', db)
+        size += os.path.getsize(db)
+        self.progress.emit(total, total)
+        save_json(os.path.join(self.dest, 'ultimo-backup.json'), {
+            'quando': datetime.now().isoformat(timespec='seconds'), 'libreria': self.src,
+            'libri': books, 'file': total, 'byte': size})
+        human = (f'{size / 1024 ** 3:.1f} GB' if size >= 1024 ** 3
+                 else f'{size / 1024 ** 2:.0f} MB')
+        return True, (f'Backup della libreria completato: {books} libri, {human} '
+                      f'({copied} file copiati, {removed} tolti).')
 
 
 class LookupWorker(QThread):
@@ -2500,6 +2649,10 @@ class MainWindow(QMainWindow):
         b = QPushButton('⟳  Ricarica')
         b.clicked.connect(self.reload)
         top.addWidget(b)
+        self.backup_btn = QPushButton('Backup libreria')
+        self.backup_btn.clicked.connect(self.backup_library_now)
+        top.addWidget(self.backup_btn)
+        self.backup_worker = None
         self.insync_btn = QPushButton()
         self.insync_btn.clicked.connect(self.toggle_insync)
         self.insync_btn.setVisible(insync_available())
@@ -2701,8 +2854,62 @@ class MainWindow(QMainWindow):
             self.log('Insync ripreso alla chiusura')
         self.insync_paused_by_me = False
 
+    # -- copia della libreria sul PC
+    def update_backup_button(self):
+        info = library_backup_info(self.lib.path) if self.lib else {}
+        if info.get('quando'):
+            when = datetime.fromisoformat(info['quando'])
+            self.backup_btn.setToolTip(
+                f"Ultimo backup della libreria: {when:%d/%m/%Y %H:%M}\n"
+                f"Cartella: {library_backup_dest(self.lib.path)}\n"
+                f"Si rifà da solo ogni {LIBRARY_BACKUP_DAYS} giorni, aggiornando la copia.")
+        else:
+            self.backup_btn.setToolTip('Nessun backup della libreria ancora fatto.')
+
+    def start_library_backup(self, force=False):
+        if not self.lib or self.backup_worker:
+            return
+        self.backup_worker = LibraryBackupWorker(self.lib.path, force)
+        self.backup_worker.progress.connect(
+            lambda n, t: self.statusBar().showMessage(f'Backup della libreria: {n} di {t} file…'))
+        self.backup_worker.done.connect(self.library_backup_done)
+        self.backup_btn.setEnabled(False)
+        self.backup_btn.setText('Backup in corso…')
+        self.statusBar().showMessage('Backup della libreria in corso…')
+        self.backup_worker.start()
+
+    def library_backup_done(self, ok, msg):
+        self.backup_worker.wait()
+        too_few = self.backup_worker.too_few
+        self.backup_worker = None
+        self.backup_btn.setEnabled(True)
+        self.backup_btn.setText('Backup libreria')
+        self.update_backup_button()
+        self.log(msg)
+        self.statusBar().showMessage(msg, 15000)
+        if too_few:
+            if self.confirm(msg + '\n\nHai tolto tu quei libri e vuoi aggiornare comunque '
+                                  'la copia? (I libri mancanti verranno tolti anche dal backup.)'):
+                self.start_library_backup(force=True)
+        elif not ok and not msg.startswith('Backup interrotto'):
+            QMessageBox.warning(self, 'Backup della libreria', msg)
+
+    def backup_library_now(self):
+        if not self.lib:
+            return
+        info = library_backup_info(self.lib.path)
+        last = (f"\nUltimo backup: {datetime.fromisoformat(info['quando']):%d/%m/%Y %H:%M}"
+                if info.get('quando') else '')
+        if self.confirm('Fare adesso la copia completa della libreria (libri e database) '
+                        f'nella cartella\n{library_backup_dest(self.lib.path)}?\n\n'
+                        'Vengono copiati solo i file nuovi o cambiati.' + last):
+            self.start_library_backup()
+
     def check_at_startup(self):
         self.pause_insync_at_startup()
+        self.update_backup_button()
+        if self.lib and library_backup_due(self.lib.path):
+            QTimer.singleShot(3000, self.start_library_backup)
         if not self.calibre_blocks():
             return
         box = QMessageBox(self)
@@ -2903,6 +3110,9 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.books_tab)
 
     def closeEvent(self, ev):
+        if self.backup_worker:
+            self.backup_worker.stop()
+            self.backup_worker.wait(15000)
         self.resume_insync_if_mine()
         self.nat_tab.shutdown()
         if self.lib:
