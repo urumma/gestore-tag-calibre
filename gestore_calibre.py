@@ -24,10 +24,10 @@ import urllib.request
 from datetime import datetime
 
 from qt.core import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDesktopServices,
+    QAbstractItemView, QAction, QApplication, QCheckBox, QComboBox, QDesktopServices,
     QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QIcon,
     QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox,
-    QProgressBar, QPushButton, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
+    QProgressBar, QPushButton, QSizePolicy, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
     QTabWidget, QThread, QTimer, QTreeWidget, QTreeWidgetItem, QUrl,
     QVBoxLayout, QWidget, Qt, pyqtSignal,
 )
@@ -2612,7 +2612,13 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.lib = None
         self.setWindowTitle(APP_NAME)
-        self.resize(1280, 800)
+        # dimensione iniziale adatta allo schermo (anche portatili 1366×768)
+        scr = QApplication.primaryScreen()
+        avail = scr.availableGeometry() if scr else None
+        if avail:
+            self.resize(min(1280, avail.width() - 20), min(800, avail.height() - 40))
+        else:
+            self.resize(1200, 700)
         central = QWidget()
         central.setObjectName('body')
         outer = QVBoxLayout(central)
@@ -2635,23 +2641,30 @@ class MainWindow(QMainWindow):
         titles.addWidget(t)
         self.lib_label = QLabel()
         self.lib_label.setObjectName('subtitle')
+        # il percorso lungo della libreria non deve allargare la finestra
+        self.lib_label.setMinimumWidth(80)
+        self.lib_label.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                     QSizePolicy.Policy.Preferred)
         titles.addWidget(self.lib_label)
         top.addLayout(titles, 1)
-        b = QPushButton('Cambia libreria…')
-        b.clicked.connect(self.choose_library)
-        top.addWidget(b)
-        self.undo_btn = QPushButton('↶ Annulla ultima modifica')
+        self.undo_btn = QPushButton('↶ Annulla')
         self.undo_btn.clicked.connect(self.undo)
         top.addWidget(self.undo_btn)
-        b = QPushButton('Registro…')
-        b.clicked.connect(self.show_log)
-        top.addWidget(b)
         b = QPushButton('⟳  Ricarica')
         b.clicked.connect(self.reload)
         top.addWidget(b)
-        self.backup_btn = QPushButton('Backup libreria')
-        self.backup_btn.clicked.connect(self.backup_library_now)
-        top.addWidget(self.backup_btn)
+        tools = QMenu(self)
+        tools.setToolTipsVisible(True)
+        a = tools.addAction('Cambia libreria…')
+        a.triggered.connect(self.choose_library)
+        a = tools.addAction('Registro delle modifiche…')
+        a.triggered.connect(self.show_log)
+        tools.addSeparator()
+        self.backup_btn = tools.addAction('Backup libreria adesso…')
+        self.backup_btn.triggered.connect(self.backup_library_now)
+        b = QPushButton('Strumenti ▾')
+        b.setMenu(tools)
+        top.addWidget(b)
         self.backup_worker = None
         self.insync_btn = QPushButton()
         self.insync_btn.clicked.connect(self.toggle_insync)
@@ -2755,6 +2768,7 @@ class MainWindow(QMainWindow):
         same = saved.get('library') and os.path.realpath(saved['library']) == os.path.realpath(path)
         self.undo_stack = saved.get('records', []) if same else []
         self.lib_label.setText(f'Libreria: {path}')
+        self.lib_label.setToolTip(path)
         self.reload()
 
     def choose_library(self):
@@ -2811,13 +2825,13 @@ class MainWindow(QMainWindow):
         state = state or insync_state()
         self._insync_state = state
         if state == 'PAUSED':
-            self.insync_btn.setText('▶  Riprendi Insync')
+            self.insync_btn.setText('▶ Riprendi Insync')
             self.insync_btn.setToolTip('Sincronizzazione in pausa: le modifiche al database '
                                        'non vengono caricate su Google Drive finché non la '
                                        'riprendi (si riprende da sola alla chiusura dell\'app, '
                                        'se l\'ha fermata l\'app).')
         elif state:
-            self.insync_btn.setText('⏸  Pausa Insync')
+            self.insync_btn.setText('⏸ Pausa Insync')
             self.insync_btn.setToolTip(f'Insync sta sincronizzando (stato: {state}). '
                                        'Conviene metterlo in pausa mentre modifichi.')
         else:
@@ -2883,7 +2897,7 @@ class MainWindow(QMainWindow):
         too_few = self.backup_worker.too_few
         self.backup_worker = None
         self.backup_btn.setEnabled(True)
-        self.backup_btn.setText('Backup libreria')
+        self.backup_btn.setText('Backup libreria adesso…')
         self.update_backup_button()
         self.log(msg)
         self.statusBar().showMessage(msg, 15000)

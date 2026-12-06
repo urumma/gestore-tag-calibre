@@ -28,7 +28,7 @@ App desktop (Qt) per mettere ordine nei tag e negli autori di una libreria
   database) nella cartella `backup-libreria` accanto al programma, aggiornando la
   copia precedente: copia solo i file nuovi o cambiati. Se il database è
   danneggiato o mancano molti libri, la copia buona non viene toccata. Il
-  pulsante «Backup libreria» la fa subito.
+  voce «Strumenti ▸ Backup libreria adesso…» la fa subito.
 - Se Calibre è aperto sulla stessa libreria, le modifiche sono bloccate.
 - Se la libreria è nella cartella di Insync, all'apertura l'app mette in pausa
   la sincronizzazione e la riprende alla chiusura (solo se l'aveva fermata lei).
