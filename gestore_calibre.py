@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 urumma
+#
+# Questo programma è software libero: puoi ridistribuirlo e/o modificarlo
+# secondo i termini della GNU General Public License pubblicata dalla Free
+# Software Foundation, versione 3 o (a tua scelta) successiva. È distribuito
+# SENZA ALCUNA GARANZIA. Vedi il file LICENSE.
 """Gestore Tag e Autori per Calibre.
 
 App desktop (Qt) per gestire tag e autori di una libreria Calibre e

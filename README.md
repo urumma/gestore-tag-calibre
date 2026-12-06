@@ -80,3 +80,10 @@ da indicare come contatto, come chiede la policy di Wikimedia per gli strumenti
 automatici: senza, le ricerche vengono rallentate molto. Si cambia da
 «Strumenti ▸ Contatto per Wikidata…» e resta salvato solo sul computer
 dell'utente (`~/.config/gestore-calibre/config.json`).
+
+## Licenza
+
+Software libero distribuito con licenza
+[GNU General Public License v3.0 o successiva](LICENSE): puoi usarlo,
+modificarlo e ridistribuirlo, purché le versioni modificate restino con la
+stessa licenza. Nessuna garanzia.

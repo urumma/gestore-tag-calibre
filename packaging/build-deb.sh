@@ -13,6 +13,7 @@ ROOT="$BUILD/gestore-calibre"
 install -Dm644 "$SRC/gestore_calibre.py" "$ROOT/usr/share/gestore-calibre/gestore_calibre.py"
 install -Dm644 "$SRC/icona.svg"          "$ROOT/usr/share/gestore-calibre/icona.svg"
 install -Dm644 "$SRC/README.md"          "$ROOT/usr/share/doc/gestore-calibre/README.md"
+install -Dm644 "$SRC/LICENSE"            "$ROOT/usr/share/doc/gestore-calibre/LICENSE"
 install -Dm755 "$HERE/gestore-calibre"   "$ROOT/usr/bin/gestore-calibre"
 install -Dm644 "$HERE/gestore-calibre.desktop" \
     "$ROOT/usr/share/applications/gestore-calibre.desktop"
@@ -37,6 +38,7 @@ Description: Gestore di tag e autori per le librerie di Calibre
  Calibre, aggiungere la nazionalità degli autori come tag, con annulla,
  backup del database e copia periodica della libreria.
  Richiede Calibre (https://calibre-ebook.com), che fornisce Python e Qt.
+ Licenza: GPL-3.0-or-later.
 CTRL
 cat > "$ROOT/DEBIAN/postinst" <<'POST'
 #!/bin/sh
