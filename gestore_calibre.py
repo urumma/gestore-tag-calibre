@@ -24,7 +24,7 @@ from datetime import datetime
 from qt.core import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDesktopServices,
     QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QIcon,
-    QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox,
     QProgressBar, QPushButton, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
     QTabWidget, QThread, QTimer, QTreeWidget, QTreeWidgetItem, QUrl,
     QVBoxLayout, QWidget, Qt, pyqtSignal,
@@ -1388,6 +1388,8 @@ class NationalityTab(QWidget):
                                             CountryDelegate(self.table, self.country_names))
         self.table.cellDoubleClicked.connect(self.open_wikidata)
         self.table.itemChanged.connect(self.on_item_changed)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.context_menu)
         lay.addWidget(self.table, 1)
 
         row = QHBoxLayout()
@@ -1465,7 +1467,9 @@ class NationalityTab(QWidget):
             'dai libri di quell\'autore. Con «Cerca» la ricerca online aiuta a scegliere.',
             'Tutti gli autori. La nazione viene aggiunta solo ai libri che non ne hanno già una.',
         ][m] + '\nDoppio clic su «Nazione da usare» per sceglierla dal menu: le scelte fatte '
-               'a mano vengono ricordate. Doppio clic sulla proposta Wikidata apre la pagina.')
+               'a mano vengono ricordate. Doppio clic sulla proposta Wikidata apre la pagina.\n'
+               'Tasto destro su una riga per togliere o sostituire una nazione nei libri '
+               'dell\'autore.')
         self.apply_btn.setText('Uniforma la nazione nei libri' if m == 2
                                else 'Aggiungi ai libri senza nazione')
         if not self.win.lib:
@@ -1599,6 +1603,96 @@ class NationalityTab(QWidget):
             f"da controllare: {counts.get('check', 0)}  •  "
             f"non trovate: {counts.get('notfound', 0)}  •  "
             f"da cercare: {counts.get('todo', 0)}")
+
+    # -- menu del tasto destro
+    def context_menu(self, pos):
+        idx = self.table.indexAt(pos)
+        if not idx.isValid() or not self.win.lib:
+            return
+        r = idx.row()
+        aid = self.table.item(r, self.COL_AUTHOR).data(Qt.ItemDataRole.UserRole)
+        st = self.stats[aid]
+        name = st['name']
+        prop = self.table.item(r, self.COL_PROP).text().strip()
+        writable = self.apply_btn.isEnabled()
+        menu = QMenu(self)
+        countries = sorted(st['by_country'].items(), key=lambda x: -x[1])
+        for c, n in countries:
+            sub = menu.addMenu(f'«{c}» ({n_libri(n)})')
+            a = sub.addAction(f'Togli «{c}» dai libri di {name}')
+            a.triggered.connect(lambda _=False, c=c: self.replace_country(aid, c, None))
+            a.setEnabled(writable)
+            for other, _ in countries:
+                if other != c:
+                    a = sub.addAction(f'Sostituisci con «{other}»')
+                    a.triggered.connect(
+                        lambda _=False, c=c, o=other: self.replace_country(aid, c, o))
+                    a.setEnabled(writable)
+            if prop and prop != c and prop not in st['by_country']:
+                a = sub.addAction(f'Sostituisci con «{prop}»')
+                a.triggered.connect(lambda _=False, c=c: self.replace_country(aid, c, prop))
+                a.setEnabled(writable)
+            a = sub.addAction('Sostituisci con…')
+            a.triggered.connect(lambda _=False, c=c: self.replace_country_ask(aid, c))
+            a.setEnabled(writable)
+            if c != prop:
+                sub.addSeparator()
+                a = sub.addAction(f'Usa «{c}» come nazione da usare')
+                a.triggered.connect(lambda _=False, c=c: self.set_prop(r, c))
+        if countries:
+            menu.addSeparator()
+        a = menu.addAction('Scegli la nazione da usare…')
+        a.triggered.connect(lambda: self.table.editItem(self.table.item(r, self.COL_PROP)))
+        if name in self.manual:
+            a = menu.addAction('Dimentica la scelta fatta a mano')
+            a.triggered.connect(lambda: self.set_prop(r, ''))
+        menu.addSeparator()
+        a = menu.addAction(f'Mostra i libri di {name}')
+        a.triggered.connect(lambda: self.win.show_books_of(name))
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def set_prop(self, r, country):
+        self.table.item(r, self.COL_PROP).setText(country)   # passa da on_item_changed
+
+    def replace_country_ask(self, aid, country):
+        names = [c for c in self.country_names() if c != country]
+        new, ok = QInputDialog.getItem(self, 'Sostituisci nazione',
+                                       f'Al posto di «{country}» nei libri di '
+                                       f"{self.stats[aid]['name']} metti:", names, 0, True)
+        new = new.strip()
+        if ok and new and new != country:
+            self.replace_country(aid, country, new)
+
+    def replace_country(self, aid, country, new):
+        """Toglie (new=None) o sostituisce un tag di nazione nei libri di un autore."""
+        lib = self.win.lib
+        name = self.stats[aid]['name']
+        changes = {}
+        for b in self.stats[aid]['books']:
+            tags = lib.tags_of(b)
+            if country not in tags:
+                continue
+            out = [t for t in tags if t != country]
+            if new and new not in out:
+                out.append(new)
+            changes[b] = tuple(out)
+        if not changes:
+            return
+        n = n_libri(len(changes))
+        if new:
+            q = f'Sostituire «{country}» con «{new}» in {n} di {name}?'
+            if new not in COUNTRIES:
+                q += f'\n\nAttenzione: «{new}» non è nell\'elenco delle nazioni.'
+            desc = f'Nazionalità: «{country}» → «{new}» in {n} di {name}'
+        else:
+            left = sum(1 for t in changes.values() if not any(x in COUNTRIES for x in t))
+            q = f'Togliere «{country}» da {n} di {name}?'
+            if left:
+                q += ('\n\n1 libro resterà senza nazione.' if left == 1
+                      else f'\n\n{left} libri resteranno senza nazione.')
+            desc = f'Nazionalità: tolto «{country}» da {n} di {name}'
+        if self.win.confirm(q):
+            self.win.write(lambda lib: lib.set_tags(changes), desc)
 
     def open_wikidata(self, r, c):
         if c != self.COL_SOURCE:
@@ -2743,6 +2837,12 @@ class MainWindow(QMainWindow):
         bb.rejected.connect(d.reject)
         lay.addWidget(bb)
         d.exec()
+
+    def show_books_of(self, author):
+        self.books_tab.show_combo.setCurrentIndex(0)
+        self.books_tab.tag_combo.setCurrentIndex(0)
+        self.books_tab.search.setText(author)
+        self.tabs.setCurrentWidget(self.books_tab)
 
     def closeEvent(self, ev):
         self.resume_insync_if_mine()

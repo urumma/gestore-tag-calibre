@@ -15,7 +15,8 @@ App desktop (Qt) per mettere ordine nei tag e negli autori di una libreria
   cognome invertiti), «Cognome, Nome», iniziali, punteggiatura, maiuscole.
 - **Nazionalità autori**: aggiunge ai libri il tag con la nazione dell'autore,
   ricavata dai tag già presenti oppure cercata su Wikidata e Wikipedia.
-  Le scelte fatte a mano vengono ricordate.
+  Le scelte fatte a mano vengono ricordate. Con il tasto destro su un autore
+  si può togliere o sostituire una nazione nei suoi libri.
 - **Annulla**: ogni modifica si può annullare (fino alle ultime 30) e viene
   annotata nel registro.
 
