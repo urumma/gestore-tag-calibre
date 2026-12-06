@@ -178,8 +178,14 @@ def calibre_gui_running():
     return False
 
 
+_SPECIAL_LETTERS = str.maketrans({'ø': 'o', 'Ø': 'o', 'æ': 'ae', 'Æ': 'ae', 'œ': 'oe',
+                                  'Œ': 'oe', 'ß': 'ss', 'ð': 'd', 'Ð': 'd', 'đ': 'd',
+                                  'Đ': 'd', 'ł': 'l', 'Ł': 'l', 'þ': 'th', 'Þ': 'th',
+                                  'ı': 'i'})
+
+
 def norm_key(name):
-    s = unicodedata.normalize('NFKD', name)
+    s = unicodedata.normalize('NFKD', name.translate(_SPECIAL_LETTERS))
     s = ''.join(c for c in s if not unicodedata.combining(c)).lower()
     s = ''.join(c if c.isalnum() else ' ' for c in s)
     return ' '.join(sorted(s.split()))
@@ -1997,6 +2003,239 @@ def polish_tables(root):
         w.setAlternatingRowColors(False)
 
 
+def n_libri(n):
+    return f'{n} libro' if n == 1 else f'{n} libri'
+
+
+class BooksTab(QWidget):
+    """Elenco dei libri: filtri, selezione multipla, aggiunta e rimozione di tag."""
+    COL_TITLE, COL_AUTHORS, COL_TAGS = range(3)
+    SHOW = ['Tutti i libri', 'Libri senza tag', 'Libri senza tag di nazione',
+            'Libri con un solo tag']
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.books = {}   # id -> (titolo, autori, tag)
+        lay = QVBoxLayout(self)
+        opts = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Cerca per titolo o autore…')
+        self.search.textChanged.connect(self.apply_filter)
+        opts.addWidget(self.search, 2)
+        opts.addWidget(QLabel('Mostra:'))
+        self.show_combo = QComboBox()
+        self.show_combo.addItems(self.SHOW)
+        self.show_combo.currentIndexChanged.connect(self.apply_filter)
+        opts.addWidget(self.show_combo)
+        opts.addWidget(QLabel('Con il tag:'))
+        self.tag_combo = QComboBox()
+        self.tag_combo.setMinimumWidth(180)
+        self.tag_combo.setMaxVisibleItems(25)
+        self.tag_combo.currentIndexChanged.connect(self.apply_filter)
+        opts.addWidget(self.tag_combo)
+        lay.addLayout(opts)
+
+        split = QSplitter()
+        self.table = QTableWidget()
+        self.table.setColumnCount(3)
+        self.table.setHorizontalHeaderLabels(['Titolo', 'Autori', 'Tag'])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        h = self.table.horizontalHeader()
+        h.setSectionResizeMode(self.COL_TAGS, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(self.COL_TITLE, 340)
+        self.table.setColumnWidth(self.COL_AUTHORS, 200)
+        self.table.itemSelectionChanged.connect(self.show_selection)
+        split.addWidget(self.table)
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        self.sel_label = QLabel('Tag dei libri selezionati')
+        self.sel_label.setObjectName('section')
+        rl.addWidget(self.sel_label)
+        self.sel_tags = QListWidget()
+        rl.addWidget(self.sel_tags)
+        split.addWidget(right)
+        split.setSizes([860, 300])
+        lay.addWidget(split, 1)
+
+        row = QHBoxLayout()
+        b = QPushButton('Seleziona tutti i visibili')
+        b.clicked.connect(self.select_visible)
+        row.addWidget(b)
+        row.addStretch()
+        self.count_label = QLabel()
+        self.count_label.setObjectName('status')
+        row.addWidget(self.count_label)
+        self.remove_btn = QPushButton('Togli tag…')
+        self.remove_btn.setObjectName('danger')
+        self.remove_btn.clicked.connect(self.remove_tag)
+        row.addWidget(self.remove_btn)
+        self.add_btn = QPushButton('Aggiungi tag…')
+        self.add_btn.setObjectName('primary')
+        self.add_btn.clicked.connect(self.add_tag)
+        row.addWidget(self.add_btn)
+        lay.addLayout(row)
+
+    # -- dati
+    def reload(self):
+        selected = set(self.selected_ids())
+        lib = self.win.lib
+        self.books = {}
+        if lib:
+            ids = lib.cache.all_book_ids()
+            titles = lib.cache.all_field_for('title', ids)
+            authors = lib.cache.all_field_for('authors', ids)
+            tags = lib.cache.all_field_for('tags', ids)
+            self.books = {b: (titles.get(b) or '', tuple(authors.get(b) or ()),
+                              tuple(tags.get(b) or ())) for b in ids}
+        cur = self.tag_combo.currentText()
+        self.tag_combo.blockSignals(True)
+        self.tag_combo.clear()
+        self.tag_combo.addItem('(qualsiasi)')
+        self.tag_combo.addItems(sorted({t for _, _, tg in self.books.values() for t in tg},
+                                       key=str.lower))
+        i = self.tag_combo.findText(cur)
+        self.tag_combo.setCurrentIndex(max(i, 0))
+        self.tag_combo.blockSignals(False)
+        t = self.table
+        t.setSortingEnabled(False)
+        t.setRowCount(len(self.books))
+        for r, (b, (title, auth, tg)) in enumerate(
+                sorted(self.books.items(), key=lambda x: x[1][0].lower())):
+            t.setItem(r, self.COL_TITLE, text_item(title, data=b))
+            t.setItem(r, self.COL_AUTHORS, text_item(', '.join(auth)))
+            tags_it = text_item(', '.join(sorted(tg, key=str.lower)))
+            tags_it.setToolTip('\n'.join(sorted(tg, key=str.lower)))
+            t.setItem(r, self.COL_TAGS, tags_it)
+        t.setSortingEnabled(True)
+        self.apply_filter()
+        if selected:
+            t.blockSignals(True)
+            sm = t.selectionModel()
+            for r in range(t.rowCount()):
+                if t.item(r, self.COL_TITLE).data(Qt.ItemDataRole.UserRole) in selected:
+                    sm.select(t.model().index(r, 0),
+                              sm.SelectionFlag.Select | sm.SelectionFlag.Rows)
+            t.blockSignals(False)
+        self.show_selection()
+
+    def apply_filter(self):
+        q = norm_key(self.search.text())
+        mode = self.show_combo.currentIndex()
+        tag = self.tag_combo.currentText() if self.tag_combo.currentIndex() > 0 else None
+        shown = 0
+        for r in range(self.table.rowCount()):
+            b = self.table.item(r, self.COL_TITLE).data(Qt.ItemDataRole.UserRole)
+            title, auth, tg = self.books[b]
+            ok = True
+            if q:
+                hay = norm_key(title + ' ' + ' '.join(auth))
+                ok = all(w in hay for w in q.split())
+            if ok and mode == 1:
+                ok = not tg
+            elif ok and mode == 2:
+                ok = not any(x in COUNTRIES for x in tg)
+            elif ok and mode == 3:
+                ok = len(tg) == 1
+            if ok and tag:
+                ok = tag in tg
+            self.table.setRowHidden(r, not ok)
+            shown += ok
+        self.count_label.setText(f'{shown} libri visibili su {len(self.books)}'
+                                 f'  •  selezionati: {len(self.selected_ids())}')
+
+    def selected_ids(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()
+                       if not self.table.isRowHidden(i.row())})
+        return [self.table.item(r, self.COL_TITLE).data(Qt.ItemDataRole.UserRole)
+                for r in rows]
+
+    def select_visible(self):
+        self.table.clearSelection()
+        sm = self.table.selectionModel()
+        self.table.blockSignals(True)
+        for r in range(self.table.rowCount()):
+            if not self.table.isRowHidden(r):
+                sm.select(self.table.model().index(r, 0),
+                          sm.SelectionFlag.Select | sm.SelectionFlag.Rows)
+        self.table.blockSignals(False)
+        self.show_selection()
+
+    def tag_counts(self, ids):
+        counts = {}
+        for b in ids:
+            for t in self.books[b][2]:
+                counts[t] = counts.get(t, 0) + 1
+        return counts
+
+    def show_selection(self):
+        ids = self.selected_ids()
+        self.sel_tags.clear()
+        counts = self.tag_counts(ids)
+        for t, c in sorted(counts.items(), key=lambda x: (-x[1], x[0].lower())):
+            self.sel_tags.addItem(f'{t}   ·   {c} di {len(ids)}')
+        self.sel_label.setText(f'Tag dei {len(ids)} libri selezionati' if ids
+                               else 'Seleziona uno o più libri (Ctrl o Maiusc + clic)')
+        self.count_label.setText(self.count_label.text().split('  •  ')[0]
+                                 + f'  •  selezionati: {len(ids)}')
+
+    # -- azioni
+    def add_tag(self):
+        ids = self.selected_ids()
+        if not ids:
+            QMessageBox.information(self, 'Aggiungi tag', 'Seleziona prima uno o più libri.')
+            return
+        all_tags = sorted({t for _, _, tg in self.books.values() for t in tg}, key=str.lower)
+        tag, ok = QInputDialog.getItem(self, 'Aggiungi tag',
+                                       f'Tag da aggiungere a {len(ids)} libri\n'
+                                       '(scegli dall\'elenco o scrivine uno nuovo):',
+                                       [''] + all_tags, 0, True)
+        tag = tag.strip()
+        if not ok or not tag:
+            return
+        existing = {t.lower(): t for t in all_tags}
+        tag = existing.get(tag.lower(), tag)
+        changes = {b: self.books[b][2] + (tag,) for b in ids if tag not in self.books[b][2]}
+        if not changes:
+            QMessageBox.information(self, 'Aggiungi tag', f'Tutti i libri hanno già «{tag}».')
+            return
+        new = '' if tag.lower() in existing else '\n(è un tag nuovo)'
+        if self.win.confirm(f'Aggiungere «{tag}» a {n_libri(len(changes))}?{new}'):
+            self.win.write(lambda lib: lib.set_tags(changes),
+                           f'Libri: aggiunto «{tag}» a {n_libri(len(changes))}')
+
+    def remove_tag(self):
+        ids = self.selected_ids()
+        if not ids:
+            QMessageBox.information(self, 'Togli tag', 'Seleziona prima uno o più libri.')
+            return
+        counts = self.tag_counts(ids)
+        if not counts:
+            QMessageBox.information(self, 'Togli tag', 'I libri selezionati non hanno tag.')
+            return
+        opts = [f'{t}  ({n_libri(c)})' for t, c in
+                sorted(counts.items(), key=lambda x: (-x[1], x[0].lower()))]
+        choice, ok = QInputDialog.getItem(self, 'Togli tag',
+                                          f'Tag da togliere dai {len(ids)} libri selezionati:',
+                                          opts, 0, False)
+        if not ok:
+            return
+        tag = choice.rsplit('  (', 1)[0]
+        changes = {b: tuple(t for t in self.books[b][2] if t != tag)
+                   for b in ids if tag in self.books[b][2]}
+        if self.win.confirm(f'Togliere «{tag}» da {n_libri(len(changes))}?'):
+            self.win.write(lambda lib: lib.set_tags(changes),
+                           f'Libri: tolto «{tag}» da {n_libri(len(changes))}')
+
+    def set_writable(self, ok):
+        self.add_btn.setEnabled(ok)
+        self.remove_btn.setEnabled(ok)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, library_path):
         super().__init__()
@@ -2057,8 +2296,10 @@ class MainWindow(QMainWindow):
         self.authors_tab = ItemsTab(self, 'authors')
         self.nat_tab = NationalityTab(self)
         self.clean_tab = AuthorCleanupTab(self)
+        self.books_tab = BooksTab(self)
         self.tabs.addTab(self.tags_tab, 'Tag')
         self.tabs.addTab(self.authors_tab, 'Autori')
+        self.tabs.addTab(self.books_tab, 'Libri')
         self.tabs.addTab(self.clean_tab, 'Pulizia autori')
         self.tabs.addTab(self.nat_tab, 'Nazionalità autori')
         lay.addWidget(self.tabs)
@@ -2102,6 +2343,7 @@ class MainWindow(QMainWindow):
     def reload(self):
         self.tags_tab.reload()
         self.authors_tab.reload()
+        self.books_tab.reload()
         self.clean_tab.reload()
         self.nat_tab.reload()
         self._gui_open = None
@@ -2126,7 +2368,8 @@ class MainWindow(QMainWindow):
         else:
             self.banner.hide()
         ok = not running and self.lib is not None
-        for t in (self.tags_tab, self.authors_tab, self.clean_tab, self.nat_tab):
+        for t in (self.tags_tab, self.authors_tab, self.books_tab, self.clean_tab,
+                  self.nat_tab):
             t.set_writable(ok)
         self.update_undo_button()
 

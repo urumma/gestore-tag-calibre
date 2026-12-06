@@ -9,6 +9,8 @@ App desktop (Qt) per mettere ordine nei tag e negli autori di una libreria
   (anche dei tag inutilizzati), ricerca di nomi simili, traduzione dei tag
   in inglese (con un dizionario dei tag più comuni, anche quelli di Google Books).
 - **Autori**: rinomina, unione, ordinamento («Cognome, Nome»), nomi simili.
+- **Libri**: elenco filtrabile (senza tag, senza nazione, con un tag scelto),
+  ricerca per titolo o autore, aggiunta e rimozione di un tag su più libri.
 - **Pulizia autori**: correzioni proposte per doppioni (accenti, nome e
   cognome invertiti), «Cognome, Nome», iniziali, punteggiatura, maiuscole.
 - **Nazionalità autori**: aggiunge ai libri il tag con la nazione dell'autore,
