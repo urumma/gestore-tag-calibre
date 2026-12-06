@@ -179,6 +179,38 @@ def calibre_gui_running():
     return False
 
 
+# ---------------------------------------------------------------- Insync
+
+def insync_available():
+    return shutil.which('insync') is not None
+
+
+def insync_state():
+    """'PAUSED', 'SYNCED', 'SYNCING', … oppure None se Insync non risponde."""
+    try:
+        out = subprocess.run(['insync', 'status'], capture_output=True, text=True,
+                             timeout=8).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r'Sync status:\s*(\S+)', out)
+    return m.group(1).upper() if m else None
+
+
+def insync_command(cmd):
+    """cmd = 'pause' o 'resume'. True se il comando è andato a buon fine."""
+    try:
+        return subprocess.run(['insync', cmd], capture_output=True,
+                              timeout=8).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def under_insync(path):
+    """La libreria si trova dentro la cartella sincronizzata da Insync?"""
+    root = os.path.realpath(os.path.expanduser('~/Insync'))
+    return os.path.realpath(path or '').startswith(root + os.sep)
+
+
 _SPECIAL_LETTERS = str.maketrans({'ø': 'o', 'Ø': 'o', 'æ': 'ae', 'Æ': 'ae', 'œ': 'oe',
                                   'Œ': 'oe', 'ß': 'ss', 'ð': 'd', 'Ð': 'd', 'đ': 'd',
                                   'Đ': 'd', 'ł': 'l', 'Ł': 'l', 'þ': 'th', 'Þ': 'th',
@@ -2316,6 +2348,11 @@ class MainWindow(QMainWindow):
         b = QPushButton('⟳  Ricarica')
         b.clicked.connect(self.reload)
         top.addWidget(b)
+        self.insync_btn = QPushButton()
+        self.insync_btn.clicked.connect(self.toggle_insync)
+        self.insync_btn.setVisible(insync_available())
+        top.addWidget(self.insync_btn)
+        self.insync_paused_by_me = False
         outer.addWidget(header)
         body = QWidget()
         body.setObjectName('body')
@@ -2372,6 +2409,9 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.check_calibre)
         self.timer.start(3000)
+        self.insync_timer = QTimer(self)
+        self.insync_timer.timeout.connect(self.update_insync_button)
+        self.insync_timer.start(15000)
         self.open_library(library_path)
 
     def use_calibre_library(self):
@@ -2459,7 +2499,58 @@ class MainWindow(QMainWindow):
             t.set_writable(ok)
         self.update_undo_button()
 
+    # -- Insync
+    def update_insync_button(self, state=None):
+        if not insync_available():
+            return
+        state = state or insync_state()
+        self._insync_state = state
+        if state == 'PAUSED':
+            self.insync_btn.setText('▶  Riprendi Insync')
+            self.insync_btn.setToolTip('Sincronizzazione in pausa: le modifiche al database '
+                                       'non vengono caricate su Google Drive finché non la '
+                                       'riprendi (si riprende da sola alla chiusura dell\'app, '
+                                       'se l\'ha fermata l\'app).')
+        elif state:
+            self.insync_btn.setText('⏸  Pausa Insync')
+            self.insync_btn.setToolTip(f'Insync sta sincronizzando (stato: {state}). '
+                                       'Conviene metterlo in pausa mentre modifichi.')
+        else:
+            self.insync_btn.setText('Insync ?')
+            self.insync_btn.setToolTip('Insync non risponde: forse non è avviato.')
+        self.insync_btn.setEnabled(state is not None)
+
+    def toggle_insync(self):
+        if getattr(self, '_insync_state', None) == 'PAUSED':
+            insync_command('resume')
+            self.insync_paused_by_me = False
+        elif insync_command('pause'):
+            self.insync_paused_by_me = True
+        self.update_insync_button()
+
+    def pause_insync_at_startup(self):
+        """Mette in pausa Insync se la libreria è nella cartella sincronizzata."""
+        if not insync_available() or not self.lib or not under_insync(self.lib.path):
+            self.update_insync_button()
+            return
+        if not load_json(CONFIG_FILE, {}).get('pausa_insync_automatica', True):
+            self.update_insync_button()
+            return
+        state = insync_state()
+        if state and state != 'PAUSED' and insync_command('pause'):
+            self.insync_paused_by_me = True
+            self.log('Insync messo in pausa all\'apertura')
+            state = 'PAUSED'
+        self.update_insync_button(state)
+
+    def resume_insync_if_mine(self):
+        if self.insync_paused_by_me and insync_state() == 'PAUSED':
+            insync_command('resume')
+            self.log('Insync ripreso alla chiusura')
+        self.insync_paused_by_me = False
+
     def check_at_startup(self):
+        self.pause_insync_at_startup()
         if not self.calibre_blocks():
             return
         box = QMessageBox(self)
@@ -2654,6 +2745,7 @@ class MainWindow(QMainWindow):
         d.exec()
 
     def closeEvent(self, ev):
+        self.resume_insync_if_mine()
         self.nat_tab.shutdown()
         if self.lib:
             self.lib.close()

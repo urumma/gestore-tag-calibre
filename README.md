@@ -24,6 +24,11 @@ App desktop (Qt) per mettere ordine nei tag e negli autori di una libreria
 - Prima di ogni modifica viene salvata una copia di `metadata.db` in
   `~/.local/share/gestore-calibre/backup` (ultime 30).
 - Se Calibre è aperto sulla stessa libreria, le modifiche sono bloccate.
+- Se la libreria è nella cartella di Insync, all'apertura l'app mette in pausa
+  la sincronizzazione e la riprende alla chiusura (solo se l'aveva fermata lei).
+  Il pulsante «Pausa/Riprendi Insync» nell'intestazione la comanda a mano.
+  Per disattivare la pausa automatica: `"pausa_insync_automatica": false` in
+  `~/.config/gestore-calibre/config.json`.
 - Tutte le modifiche passano dalle funzioni interne di Calibre, che tengono
   coerenti database e cartelle dei libri.
 
