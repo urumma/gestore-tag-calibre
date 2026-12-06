@@ -8,6 +8,7 @@ Avvio:  calibre-debug -e gestore_calibre.py  [-- --library /percorso/libreria]
 """
 
 import difflib
+import gzip
 import json
 import os
 import re
@@ -38,6 +39,7 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
 WIKIDATA_CACHE = os.path.join(CONFIG_DIR, 'wikidata_cache.json')
 MANUAL_FILE = os.path.join(CONFIG_DIR, 'nazioni_scelte_a_mano.json')
 IGNORED_AUTHORS_FILE = os.path.join(CONFIG_DIR, 'autori_ignorati.json')
+COUNTRY_LABELS_FILE = os.path.join(CONFIG_DIR, 'nomi_nazioni_wikidata.json')
 UNDO_FILE = os.path.join(DATA_DIR, 'annulla.json')
 LOG_FILE = os.path.join(DATA_DIR, 'registro.txt')
 MAX_UNDO = 30
@@ -348,25 +350,58 @@ class Library:
 
 # ---------------------------------------------------------------- Wikidata
 
+# Ritmo delle richieste: almeno BASE_INTERVAL secondi tra una e l'altra.
+# Se un server chiede di rallentare l'intervallo raddoppia (fino a MAX_INTERVAL)
+# e torna giù piano piano solo dopo molte richieste andate bene.
+BASE_INTERVAL = 1.5
+MAX_INTERVAL = 20.0
+_pace = {'interval': BASE_INTERVAL, 'last': 0.0, 'ok': 0}
+
+
+def _throttle():
+    delay = _pace['last'] + _pace['interval'] - time.monotonic()
+    if delay > 0:
+        time.sleep(delay)
+    _pace['last'] = time.monotonic()
+
+
+def _slow_down():
+    _pace['interval'] = min(_pace['interval'] * 2, MAX_INTERVAL)
+    _pace['ok'] = 0
+
+
+def _went_well():
+    _pace['ok'] += 1
+    if _pace['ok'] >= 30 and _pace['interval'] > BASE_INTERVAL:
+        _pace['interval'] = max(BASE_INTERVAL, _pace['interval'] / 1.5)
+        _pace['ok'] = 0
+
+
 def api_get(host, params):
     """Chiamata alle API MediaWiki (Wikidata o Wikipedia) con attese e tentativi."""
     params = dict(params, format='json', maxlag='5')
     url = f'https://{host}/w/api.php?' + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={'User-Agent': user_agent()})
+    req = urllib.request.Request(url, headers={'User-Agent': user_agent(),
+                                               'Accept-Encoding': 'gzip'})
     attempts = 8
     for attempt in range(attempts):
+        _throttle()
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
-                data = json.loads(r.read().decode('utf-8'))
+                raw = r.read()
+                if r.headers.get('Content-Encoding') == 'gzip':
+                    raw = gzip.decompress(raw)
+                data = json.loads(raw.decode('utf-8'))
             err = data.get('error')
             if err:
                 code = err.get('code', '')
                 if code in ('maxlag', 'ratelimited', 'cirrussearch-too-busy-error') \
                         and attempt < attempts - 1:
-                    _wait(5 * (attempt + 1), f'{host} è occupato')
+                    _slow_down()
+                    _wait(10 * (attempt + 1), f'{host} è occupato')
                     continue
                 raise RuntimeError(f"{host}: {err.get('info', code)}")
-            time.sleep(0.4)   # ritmo gentile verso i server Wikimedia
+            _went_well()
             return data
         except urllib.error.HTTPError as e:
             if attempt == attempts - 1 or e.code not in (429, 500, 502, 503, 504):
@@ -375,7 +410,8 @@ def api_get(host, params):
                 wait = int(e.headers.get('Retry-After', ''))
             except ValueError:
                 wait = 0
-            _wait(max(wait, 5 * (attempt + 1)), f'{host} chiede di rallentare')
+            _slow_down()
+            _wait(max(wait, 15 * (attempt + 1)), f'{host} chiede di rallentare')
         except OSError:
             if attempt == attempts - 1:
                 raise
@@ -408,7 +444,7 @@ def lang_value(d, key):
     return ''
 
 
-_country_label_cache = {}
+_country_label_cache = {}   # salvato su disco: le nazioni sono sempre le stesse
 
 
 def country_labels(qids):
@@ -570,6 +606,13 @@ class LookupWorker(QThread):
             on_wait = None
 
     def _run(self):
+        _country_label_cache.update(load_json(COUNTRY_LABELS_FILE, {}))
+        try:
+            self._lookup_all()
+        finally:
+            save_json(COUNTRY_LABELS_FILE, _country_label_cache)
+
+    def _lookup_all(self):
         total = len(self.authors)
         for n, (aid, name, titles) in enumerate(self.authors, 1):
             if self._stop:
@@ -1647,9 +1690,24 @@ class NationalityTab(QWidget):
             a = menu.addAction('Dimentica la scelta fatta a mano')
             a.triggered.connect(lambda: self.set_prop(r, ''))
         menu.addSeparator()
+        a = menu.addAction(f'Cerca {name} sul web')
+        a.setToolTip('Apre il browser con una ricerca sulla nazionalità dell\'autore')
+        a.triggered.connect(lambda: self.search_web(aid))
         a = menu.addAction(f'Mostra i libri di {name}')
         a.triggered.connect(lambda: self.win.show_books_of(name))
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def search_web(self, aid):
+        """Apre nel browser una ricerca con nome dell'autore + titolo di un suo libro."""
+        lib = self.win.lib
+        name = self.stats[aid]['name']
+        titles = [lib.cache.field_for('title', b) for b in sorted(self.stats[aid]['books'])]
+        title = next((short_title(t) for t in titles if t and t.strip()), '')
+        q = f'"{name}" scrittore nazionalità'
+        if title:
+            q += f' {title}'
+        QDesktopServices.openUrl(QUrl('https://www.google.com/search?q='
+                                      + urllib.parse.quote(q)))
 
     def set_prop(self, r, country):
         self.table.item(r, self.COL_PROP).setText(country)   # passa da on_item_changed
