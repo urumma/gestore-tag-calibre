@@ -1694,8 +1694,9 @@ class AuthorCleanupTab(QWidget):
         intro = QLabel(
             'Correzioni proposte per i nomi degli autori: doppioni (anche senza accenti o con '
             'nome e cognome invertiti), «Cognome, Nome», iniziali, punteggiatura, maiuscole.\n'
-            'Le proposte sicure sono già spuntate. Puoi modificare il nome corretto con un '
-            'doppio clic. Se il nome corretto esiste già, i due autori vengono uniti.')
+            'Spunta le correzioni da applicare (⚠ = da controllare con attenzione). Puoi '
+            'modificare il nome corretto con un doppio clic. Se il nome corretto esiste già, '
+            'i due autori vengono uniti.')
         intro.setWordWrap(True)
         intro.setObjectName('intro')
         lay.addWidget(intro)
@@ -1751,7 +1752,22 @@ class AuthorCleanupTab(QWidget):
         self.status.setObjectName('status')
         lay.addWidget(self.status)
 
+    def saved_state(self):
+        """Spunte e nomi corretti a mano attuali, per ritrovarli dopo un ricaricamento."""
+        checked, edited = set(), {}
+        for r, p in enumerate(self.props):
+            if r >= self.table.rowCount():
+                break
+            name = self.table.item(r, self.COL_NAME).text()
+            if self.table.item(r, self.COL_CHECK).checkState() == Qt.CheckState.Checked:
+                checked.add(name)
+            tgt = self.table.item(r, self.COL_TARGET).text().strip()
+            if tgt != p['target']:
+                edited[name] = tgt
+        return checked, edited
+
     def reload(self):
+        checked, edited = self.saved_state()
         self._filling = True
         self.table.setRowCount(0)
         self.props = []
@@ -1763,7 +1779,9 @@ class AuthorCleanupTab(QWidget):
         for r, p in enumerate(self.props):
             chk = QTableWidgetItem()
             chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-            chk.setCheckState(Qt.CheckState.Checked if p['sure'] else Qt.CheckState.Unchecked)
+            # Di base nessuna spunta: le sceglie l'utente (e restano dopo ogni modifica)
+            chk.setCheckState(Qt.CheckState.Checked if p['name'] in checked
+                              else Qt.CheckState.Unchecked)
             self.table.setItem(r, self.COL_CHECK, chk)
             self.table.setItem(r, self.COL_NAME, text_item(p['name'], data=p['id']))
             self.table.setItem(r, self.COL_BOOKS, num_item(p['books']))
@@ -1771,7 +1789,8 @@ class AuthorCleanupTab(QWidget):
             if not p['sure']:
                 reasons = '⚠ ' + reasons
             self.table.setItem(r, self.COL_REASON, text_item(reasons))
-            self.table.setItem(r, self.COL_TARGET, text_item(p['target'], editable=True))
+            self.table.setItem(r, self.COL_TARGET,
+                               text_item(edited.get(p['name'], p['target']), editable=True))
             self.table.setItem(r, self.COL_EFFECT, text_item(''))
             self.update_effect(r)
         self._filling = False
