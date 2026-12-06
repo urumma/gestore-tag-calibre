@@ -738,6 +738,203 @@ def author_cleanup_proposals(authors):
     return sorted(out, key=lambda p: (not p['sure'], p['name'].lower()))
 
 
+# ---------------------------------------------------------------- traduzione tag inglesi
+
+# Tag inglese (minuscolo) -> traduzioni possibili, in ordine di preferenza.
+# Se una traduzione esiste già nella libreria viene scelta quella (i tag si uniscono).
+# Stringa vuota = tag generico, proposto per l'eliminazione.
+EN_TAGS = {
+    'fiction': ['Narrativa', 'Romanzo'],
+    'general': [''],
+    'literary': ['Narrativa'],
+    'literature': ['Letteratura', 'Narrativa'],
+    'novel': ['Romanzo'], 'novels': ['Romanzo'],
+    'short stories': ['Racconti'], 'short story': ['Racconti'],
+    'short stories (single author)': ['Racconti'], 'anthologies': ['Antologie', 'Racconti'],
+    'mystery': ['Giallo'], 'mystery & detective': ['Giallo', 'Poliziesco'],
+    'detective': ['Poliziesco', 'Giallo'], 'detective and mystery stories': ['Giallo'],
+    'crime': ['Poliziesco', 'Giallo'], 'police procedural': ['Poliziesco'],
+    'true crime': ['Storie Vere', 'Cronaca Nera'], 'organized crime': ['Crimine Organizzato'],
+    'thrillers': ['Thriller'], 'psychological': ['Thriller Psicologico', 'Psicologico'],
+    'suspense': ['Suspence', 'Suspense'],
+    'espionage': ['Spionaggio'], 'spy': ['Spionaggio'], 'spy stories': ['Spionaggio'],
+    'historical': ['Storico'], 'historical fiction': ['Storico'], 'history': ['Storia'],
+    'action & adventure': ['Avventura', 'Azione'], 'adventure': ['Avventura'],
+    'action': ['Azione'],
+    'science fiction': ['Fantascienza'], 'sci-fi': ['Fantascienza'],
+    'paranormal': ['Paranormale'], 'supernatural': ['Soprannaturale', 'Paranormale'],
+    'ghost stories': ['Storie di Fantasmi', 'Horror'],
+    'love stories': ['Rosa'], 'romance': ['Rosa'], 'erotica': ['Narrativa Erotica'],
+    'humor': ['Comico'], 'humorous': ['Comico'], 'comedy': ['Comico'],
+    'classics': ['Classici'], 'classic': ['Classici'],
+    'biography': ['Biografie'], 'biography & autobiography': ['Biografie'],
+    'autobiography': ['Autobiografie', 'Biografie'], 'memoir': ['Memorie', 'Biografie'],
+    'memoirs': ['Memorie', 'Biografie'],
+    'juvenile fiction': ['Ragazzi'], 'young adult fiction': ['Ragazzi'],
+    "children's stories": ['Ragazzi'], 'children': ['Ragazzi'],
+    'coming of age': ['Romanzo di Formazione'], 'family life': ['Famiglia'],
+    'family': ['Famiglia'], 'friendship': ['Amicizia'], 'women': ['Donne'],
+    'contemporary women': ['Narrativa Femminile'], 'sagas': ['Saghe'],
+    'war': ['Guerra'], 'war & military': ['Guerra'], 'military': ['Guerra'],
+    'world war i': ['Prima Guerra Mondiale'], 'world war, 1914-1918': ['Prima Guerra Mondiale'],
+    'world war ii': ['Seconda Guerra Mondiale'],
+    'world war, 1939-1945': ['Seconda Guerra Mondiale'], 'holocaust': ['Olocausto'],
+    'politics': ['Politica'], 'political': ['Politica'], 'political science': ['Scienze Politiche'],
+    'social science': ['Sociologia', 'Scienze Sociali'], 'sociology': ['Sociologia'],
+    'philosophy': ['Filosofia'], 'psychology': ['Psicologia'], 'religion': ['Religione'],
+    'spirituality': ['Spiritualità'], 'prayer': ['Preghiera'], 'buddhism': ['Buddismo'],
+    'meditation': ['Meditazione'], 'self-help': ['Crescita Personale'],
+    'personal growth': ['Crescita Personale'], 'self-esteem': ['Autostima'],
+    'personal finance': ['Finanza Personale'], 'business & economics': ['Economia'],
+    'economics': ['Economia'], 'business': ['Economia'],
+    'science': ['Scienza'], 'medical': ['Medicina'], 'medicine': ['Medicina'],
+    'health & fitness': ['Salute'], 'health': ['Salute'],
+    'nature': ['Natura'], 'animals': ['Animali'], 'environment': ['Ambiente'],
+    'cooking': ['Cucina'], 'cookbooks': ['Cucina'], 'travel': ['Viaggi'],
+    'sports & recreation': ['Sport'], 'music': ['Musica', 'Musicale'],
+    'art': ['Arte'], 'poetry': ['Poesia'], 'drama': ['Teatro'],
+    'essays': ['Saggio'], 'essay': ['Saggio'], 'nonfiction': ['Saggistica', 'Saggio'],
+    'non-fiction': ['Saggistica', 'Saggio'], 'journalism': ['Giornalismo'],
+    'current events': ['Attualità'], 'reference': ['Consultazione'],
+    'language arts & disciplines': ['Linguistica'], 'literary criticism': ['Critica Letteraria'],
+    'education': ['Istruzione'], 'computers': ['Informatica'],
+    'mafia': ['Mafia'], 'dystopian': ['Distopia'], 'fairy tales': ['Fiabe'],
+    'legends, myths, fables': ['Miti e Leggende'], 'mythology': ['Mitologia'],
+    'adult': ['Adulti'], 'adults': ['Adulti'], 'culture': ['Cultura'],
+}
+# Parole inglesi usate normalmente anche in italiano: non vanno tradotte.
+EN_LOANWORDS = {'thriller', 'fantasy', 'horror', 'noir', 'sport', 'reportage', 'pulp',
+                'splatter', 'cyberpunk', 'steampunk', 'mafia', 'urania', 'suspence',
+                'manga', 'fumetti', 'graphic novel', 'chick lit', 'new adult', 'young adult'}
+EN_WORDS = {'the', 'of', 'and', 'stories', 'story', 'fiction', 'general', 'women', 'war',
+            'life', 'world', 'history', 'love', 'books', 'book', 'novel', 'social',
+            'personal', 'family', 'science', 'self', 'help', 'children', 'american',
+            'british', 'english', 'literary', 'mystery', 'detective', 'crime'}
+
+
+def english_tag_proposals(tags):
+    """tags: {id: (nome, libri)}. Proposte di traduzione per i tag in inglese."""
+    existing = {n.lower(): n for n, _ in tags.values()}
+    out = []
+    for tid, (name, cnt) in tags.items():
+        key = ' '.join(name.lower().split())
+        if key in EN_LOANWORDS:
+            continue
+        if key in EN_TAGS:
+            choices = EN_TAGS[key]
+            target = next((existing[c.lower()] for c in choices
+                           if c and c.lower() in existing), choices[0])
+            if target.lower() == key:
+                continue
+            note = ('tag generico: proposto da eliminare' if target == ''
+                    else 'traduzione dal dizionario')
+            out.append({'id': tid, 'name': name, 'books': cnt, 'target': target,
+                        'note': note, 'sure': target != ''})
+        elif re.fullmatch(r"[A-Za-z&',\- ]+", name) and \
+                (set(key.replace('&', ' ').split()) & EN_WORDS):
+            out.append({'id': tid, 'name': name, 'books': cnt, 'target': '',
+                        'note': 'sembra inglese: scrivi tu la traduzione', 'sure': False})
+    return sorted(out, key=lambda p: p['name'].lower())
+
+
+class TranslateTagsDialog(QDialog):
+    COL_CHECK, COL_NAME, COL_BOOKS, COL_TARGET, COL_EFFECT = range(5)
+
+    def __init__(self, parent, tags):
+        super().__init__(parent)
+        self.setWindowTitle('Traduci i tag in inglese')
+        self.resize(960, 520)
+        self.tags = tags
+        self.existing = {n.lower(): n for n, _ in tags.values()}
+        self.props = english_tag_proposals(tags)
+        self._filling = True
+        lay = QVBoxLayout(self)
+        intro = QLabel(
+            'Tag in inglese trovati nella libreria, con la traduzione proposta. Se la traduzione '
+            'è già un tuo tag, i due vengono uniti. Doppio clic su «Traduzione» per cambiarla. '
+            'Lasciando la traduzione vuota, il tag spuntato viene eliminato dai libri.')
+        intro.setObjectName('intro')
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        self.table = QTableWidget(len(self.props), 5)
+        self.table.setHorizontalHeaderLabels(['Applica', 'Tag inglese', 'Libri', 'Traduzione',
+                                              'Effetto'])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked |
+                                   QAbstractItemView.EditTrigger.EditKeyPressed)
+        self.table.horizontalHeader().setSectionResizeMode(
+            self.COL_EFFECT, QHeaderView.ResizeMode.Stretch)
+        for col, wdt in ((self.COL_CHECK, 60), (self.COL_NAME, 200), (self.COL_BOOKS, 50),
+                         (self.COL_TARGET, 220)):
+            self.table.setColumnWidth(col, wdt)
+        for r, p in enumerate(self.props):
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            chk.setCheckState(Qt.CheckState.Checked if p['sure'] else Qt.CheckState.Unchecked)
+            self.table.setItem(r, self.COL_CHECK, chk)
+            self.table.setItem(r, self.COL_NAME, text_item(p['name'], data=p['id']))
+            self.table.setItem(r, self.COL_BOOKS, num_item(p['books']))
+            self.table.setItem(r, self.COL_TARGET, text_item(p['target'], editable=True))
+            self.table.setItem(r, self.COL_EFFECT, text_item(''))
+            self.update_effect(r)
+        self.table.itemChanged.connect(self.on_changed)
+        polish_tables(self)
+        lay.addWidget(self.table, 1)
+        self.empty = QLabel('Nessun tag in inglese trovato: la libreria è già tutta in italiano.')
+        self.empty.setObjectName('status')
+        self.empty.setVisible(not self.props)
+        lay.addWidget(self.empty)
+        bb = QDialogButtonBox()
+        self.ok_btn = bb.addButton('Applica traduzioni', QDialogButtonBox.ButtonRole.AcceptRole)
+        self.ok_btn.setObjectName('primary')
+        self.ok_btn.setEnabled(bool(self.props))
+        bb.addButton('Annulla', QDialogButtonBox.ButtonRole.RejectRole)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self._filling = False
+
+    def update_effect(self, r):
+        name = self.table.item(r, self.COL_NAME).text()
+        tgt = self.table.item(r, self.COL_TARGET).text().strip()
+        other = self.existing.get(tgt.lower())
+        if not tgt:
+            txt = 'elimina il tag dai libri (tag generico)'
+        elif tgt == name:
+            txt = 'nessuna modifica'
+        elif other and other != name:
+            txt = f'unisce con il tag esistente «{other}»'
+        else:
+            txt = f'rinomina in «{tgt}»'
+        it = self.table.item(r, self.COL_EFFECT)
+        it.setText(txt)
+        if r < len(self.props):
+            it.setToolTip(self.props[r]['note'])
+
+    def on_changed(self, item):
+        if self._filling or item.column() != self.COL_TARGET:
+            return
+        self._filling = True
+        self.update_effect(item.row())
+        self.table.item(item.row(), self.COL_CHECK).setCheckState(Qt.CheckState.Checked)
+        self._filling = False
+
+    def result_plan(self):
+        """(rinomine {id: nuovo nome}, id da eliminare)"""
+        renames, deletes = {}, []
+        for r in range(self.table.rowCount()):
+            if self.table.item(r, self.COL_CHECK).checkState() != Qt.CheckState.Checked:
+                continue
+            tid = self.table.item(r, self.COL_NAME).data(Qt.ItemDataRole.UserRole)
+            name = self.table.item(r, self.COL_NAME).text()
+            tgt = self.table.item(r, self.COL_TARGET).text().strip()
+            if not tgt:
+                deletes.append(tid)
+            elif tgt != name:
+                renames[tid] = tgt
+        return renames, deletes
+
+
 # ---------------------------------------------------------------- interfaccia
 
 def num_item(value):
@@ -880,6 +1077,7 @@ class ItemsTab(QWidget):
         else:
             add('Elimina selezionati', self.delete).setObjectName('danger')
             add('Elimina inutilizzati', self.delete_unused).setObjectName('danger')
+            add('Traduci tag inglesi…', self.translate)
         add('Trova nomi simili…', self.similar, write=False)
         btns.addStretch()
         self.count_label = QLabel()
@@ -1033,6 +1231,27 @@ class ItemsTab(QWidget):
         if mapping:
             self.win.write(lambda lib: lib.rename(self.field, mapping),
                            f'{self.kind()}: unite {len(d.merges)} coppie di nomi simili')
+
+    def translate(self):
+        d = TranslateTagsDialog(self, self.data)
+        if d.exec() != QDialog.DialogCode.Accepted:
+            return
+        renames, deletes = d.result_plan()
+        if not renames and not deletes:
+            return
+        books = self.affected_books(list(renames) + deletes)
+        if not self.win.confirm(f'Tradurre {len(renames)} tag'
+                                + (f' ed eliminarne {len(deletes)}' if deletes else '')
+                                + f'?\nLibri modificati: {books}'):
+            return
+
+        def action(lib):
+            if renames:
+                lib.rename('tags', renames)
+            if deletes:
+                lib.remove_tags(deletes)
+        self.win.write(action, f'Tag: tradotti {len(renames)} tag inglesi'
+                       + (f', eliminati {len(deletes)}' if deletes else ''))
 
     def kind(self):
         return 'Autori' if self.field == 'authors' else 'Tag'

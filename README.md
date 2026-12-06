@@ -6,7 +6,8 @@ App desktop (Qt) per mettere ordine nei tag e negli autori di una libreria
 ## Funzioni
 
 - **Tag**: ricerca, numero di libri per tag, rinomina, unione, eliminazione
-  (anche dei tag inutilizzati), ricerca di nomi simili.
+  (anche dei tag inutilizzati), ricerca di nomi simili, traduzione dei tag
+  in inglese (con un dizionario dei tag più comuni, anche quelli di Google Books).
 - **Autori**: rinomina, unione, ordinamento («Cognome, Nome»), nomi simili.
 - **Pulizia autori**: correzioni proposte per doppioni (accenti, nome e
   cognome invertiti), «Cognome, Nome», iniziali, punteggiatura, maiuscole.
