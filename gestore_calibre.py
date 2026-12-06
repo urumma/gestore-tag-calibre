@@ -857,8 +857,9 @@ class TranslateTagsDialog(QDialog):
         self._filling = True
         lay = QVBoxLayout(self)
         intro = QLabel(
-            'Tag in inglese trovati nella libreria, con la traduzione proposta. Se la traduzione '
-            'è già un tuo tag, i due vengono uniti. Doppio clic su «Traduzione» per cambiarla. '
+            'Tag in inglese trovati nella libreria, con la traduzione proposta: spunta quelli da '
+            'tradurre. Se la traduzione è già un tuo tag, i due vengono uniti. Doppio clic su '
+            '«Traduzione» per cambiarla. '
             'Lasciando la traduzione vuota, il tag spuntato viene eliminato dai libri.')
         intro.setObjectName('intro')
         intro.setWordWrap(True)
@@ -877,7 +878,7 @@ class TranslateTagsDialog(QDialog):
         for r, p in enumerate(self.props):
             chk = QTableWidgetItem()
             chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-            chk.setCheckState(Qt.CheckState.Checked if p['sure'] else Qt.CheckState.Unchecked)
+            chk.setCheckState(Qt.CheckState.Unchecked)   # le sceglie l'utente
             self.table.setItem(r, self.COL_CHECK, chk)
             self.table.setItem(r, self.COL_NAME, text_item(p['name'], data=p['id']))
             self.table.setItem(r, self.COL_BOOKS, num_item(p['books']))
@@ -1307,6 +1308,7 @@ class NationalityTab(QWidget):
         self.win = win
         self.cache = load_json(WIKIDATA_CACHE, {})
         self.manual = load_json(MANUAL_FILE, {})
+        self.user_checked = set()   # autori spuntati dall'utente (nessuno all'avvio)
         self.worker = None
         self.rows = {}    # author_id -> riga
         self.stats = {}   # author_id -> dati sui libri
@@ -1502,7 +1504,8 @@ class NationalityTab(QWidget):
         r = self.rows.get(aid)
         if r is None:
             return
-        prop, src, qid, others, check, state = self.proposal(aid)
+        prop, src, qid, others, _check, state = self.proposal(aid)
+        check = self.stats[aid]['name'] in self.user_checked
         self.table.item(r, self.COL_PROP).setText(prop)
         it = self.table.item(r, self.COL_SOURCE)
         it.setText(src)
@@ -1514,16 +1517,26 @@ class NationalityTab(QWidget):
         self.table.item(r, self.COL_AUTHOR).setData(self.STATE_ROLE, state)
 
     def on_item_changed(self, item):
-        if self._filling or item.column() != self.COL_PROP:
+        if self._filling:
             return
         r = item.row()
         aid = self.table.item(r, self.COL_AUTHOR).data(Qt.ItemDataRole.UserRole)
         name = self.stats[aid]['name']
+        if item.column() == self.COL_CHECK:
+            if item.checkState() == Qt.CheckState.Checked:
+                self.user_checked.add(name)
+            else:
+                self.user_checked.discard(name)
+            return
+        if item.column() != self.COL_PROP:
+            return
         text = item.text().strip()
         if text:
             self.manual[name] = text
+            self.user_checked.add(name)   # scegliere una nazione a mano la spunta
         else:
             self.manual.pop(name, None)
+            self.user_checked.discard(name)
         save_json(MANUAL_FILE, self.manual)
         self._filling = True
         self.fill_row(aid)
@@ -1665,6 +1678,9 @@ class NationalityTab(QWidget):
                     + ', '.join(sorted(unknown)))
         title = 'Uniformare la nazione?' if uniform else 'Aggiungere il tag di nazione?'
         if self.win.confirm(f'{title}\n\n{msg}'):
+            for aid, r in self.rows.items():
+                if self.table.item(r, self.COL_CHECK).checkState() == Qt.CheckState.Checked:
+                    self.user_checked.discard(self.stats[aid]['name'])
             verb = 'uniformata' if uniform else 'aggiunta'
             self.win.write(lambda lib: lib.set_tags(changes),
                            f'Nazionalità {verb} per {authors} autori')
