@@ -45,7 +45,10 @@ UNDO_FILE = os.path.join(DATA_DIR, 'annulla.json')
 LOG_FILE = os.path.join(DATA_DIR, 'registro.txt')
 MAX_UNDO = 30
 # Copia completa della libreria (libri + database) sul disco del PC
-LIBRARY_BACKUP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+# Accanto al programma se la cartella è scrivibile (copia di sviluppo), altrimenti
+# (app installata in /usr/share) nella cartella dei dati dell'utente.
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+LIBRARY_BACKUP_DIR = os.path.join(_APP_DIR if os.access(_APP_DIR, os.W_OK) else DATA_DIR,
                                   'backup-libreria')
 LIBRARY_BACKUP_DAYS = 10
 # Cartelle/file di Calibre che non servono nella copia (si ricreano da soli)

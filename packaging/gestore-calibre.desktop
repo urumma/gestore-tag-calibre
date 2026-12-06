@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Gestore Tag e Autori Calibre
+Comment=Gestisce tag, autori e nazionalità dei libri di Calibre
+Exec=gestore-calibre
+Icon=gestore-calibre
+Terminal=false
+Categories=Office;
+StartupWMClass=gestore-calibre
