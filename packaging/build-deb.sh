@@ -2,7 +2,7 @@
 # Crea il pacchetto di installazione .deb (Linux Mint, Ubuntu, Debian).
 # Uso: packaging/build-deb.sh            -> dist/gestore-calibre_<versione>_all.deb
 set -eu
-VERSION=1.2.0
+VERSION=1.2.1
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(dirname "$HERE")
 OUT="$SRC/dist"

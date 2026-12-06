@@ -1914,6 +1914,9 @@ class NationalityTab(QWidget):
     # -- ricerca online
     def start_lookup(self):
         lib = self.win.lib
+        cfg = load_json(CONFIG_FILE, {})
+        if not cfg.get('contatto') and not cfg.get('contatto_chiesto'):
+            self.win.ask_contact(first_time=True)
         authors = []
         for aid, r in self.rows.items():
             if self.table.isRowHidden(r):
@@ -2662,6 +2665,10 @@ class MainWindow(QMainWindow):
         a.triggered.connect(self.choose_library)
         a = tools.addAction('Registro delle modifiche…')
         a.triggered.connect(self.show_log)
+        a = tools.addAction('Contatto per Wikidata…')
+        a.setToolTip('Indirizzo email mandato a Wikidata e Wikipedia con le ricerche: '
+                     'con un contatto le ricerche non vengono rallentate')
+        a.triggered.connect(lambda: self.ask_contact())
         tools.addSeparator()
         self.backup_btn = tools.addAction('Backup libreria adesso…')
         self.backup_btn.triggered.connect(self.backup_library_now)
@@ -2870,6 +2877,45 @@ class MainWindow(QMainWindow):
             insync_command('resume')
             self.log('Insync ripreso alla chiusura')
         self.insync_paused_by_me = False
+
+    # -- contatto per Wikidata/Wikipedia
+    def ask_contact(self, first_time=False):
+        """Chiede (facoltativo) un indirizzo email da mettere nello User-Agent."""
+        cfg = load_json(CONFIG_FILE, {})
+        current = cfg.get('contatto', '')
+        intro = ('Prima di cercare la nazionalità degli autori:\n\n' if first_time else '')
+        text = (intro +
+                'Wikidata e Wikipedia chiedono ai programmi di indicare un contatto. '
+                'Senza, le ricerche vengono rallentate molto (anche minuti di attesa).\n\n'
+                'Il contatto viene mandato solo a Wikidata e Wikipedia insieme alle '
+                'ricerche, non è pubblico e resta salvato solo su questo computer.\n\n'
+                'Indirizzo email (facoltativo, lascia vuoto per non indicarlo):')
+        while True:
+            value, ok = QInputDialog.getText(self, 'Contatto per Wikidata', text,
+                                             QLineEdit.EchoMode.Normal, current)
+            if not ok:
+                if first_time:      # non chiedere più: si cambia da Strumenti
+                    cfg['contatto_chiesto'] = True
+                    save_json(CONFIG_FILE, cfg)
+                return
+            value = value.strip()
+            if not value or re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', value) or \
+                    re.fullmatch(r'https?://\S+', value):
+                break
+            QMessageBox.warning(self, 'Contatto per Wikidata',
+                                'Non sembra un indirizzo email valido. Riprova '
+                                'o lascia il campo vuoto.')
+            current = value
+        cfg = load_json(CONFIG_FILE, {})
+        cfg['contatto_chiesto'] = True
+        if value:
+            cfg['contatto'] = value
+        else:
+            cfg.pop('contatto', None)
+        save_json(CONFIG_FILE, cfg)
+        self.statusBar().showMessage(
+            'Contatto per Wikidata salvato.' if value
+            else 'Nessun contatto: le ricerche online potranno essere più lente.', 8000)
 
     # -- copia della libreria sul PC
     def update_backup_button(self):

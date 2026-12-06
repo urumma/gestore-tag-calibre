@@ -50,7 +50,7 @@ packaging/build-deb.sh
 e si installa con:
 
 ```bash
-sudo apt install ./dist/gestore-calibre_1.2.0_all.deb
+sudo apt install ./dist/gestore-calibre_1.2.1_all.deb
 ```
 
 L'app compare nel menu Ufficio e si avvia anche con il comando
@@ -75,6 +75,8 @@ calibre-debug -e gestore_calibre.py -- --library /percorso/libreria
 ## Ricerca della nazionalità
 
 La ricerca usa le API pubbliche di Wikidata e Wikipedia, rispettandone i
-limiti di velocità. Facoltativamente si può indicare un contatto in
-`~/.config/gestore-calibre/config.json` (chiave `"contatto"`), come chiede la
-policy di Wikimedia per gli strumenti automatici.
+limiti di velocità. La prima volta l'app chiede un indirizzo email facoltativo
+da indicare come contatto, come chiede la policy di Wikimedia per gli strumenti
+automatici: senza, le ricerche vengono rallentate molto. Si cambia da
+«Strumenti ▸ Contatto per Wikidata…» e resta salvato solo sul computer
+dell'utente (`~/.config/gestore-calibre/config.json`).
