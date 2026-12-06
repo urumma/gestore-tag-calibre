@@ -1,0 +1,2085 @@
+#!/usr/bin/env python3
+"""Gestore Tag e Autori per Calibre.
+
+App desktop (Qt) per gestire tag e autori di una libreria Calibre e
+aggiungere ai libri il tag con la nazionalità dell'autore (da Wikidata).
+
+Avvio:  calibre-debug -e gestore_calibre.py  [-- --library /percorso/libreria]
+"""
+
+import difflib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+
+from qt.core import (
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDesktopServices,
+    QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QIcon,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
+    QProgressBar, QPushButton, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
+    QTabWidget, QThread, QTimer, QTreeWidget, QTreeWidgetItem, QUrl,
+    QVBoxLayout, QWidget, Qt, pyqtSignal,
+)
+
+APP_NAME = 'Gestore Tag e Autori Calibre'
+CONFIG_DIR = os.path.expanduser('~/.config/gestore-calibre')
+DATA_DIR = os.path.expanduser('~/.local/share/gestore-calibre')
+BACKUP_DIR = os.path.join(DATA_DIR, 'backup')
+CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
+WIKIDATA_CACHE = os.path.join(CONFIG_DIR, 'wikidata_cache.json')
+MANUAL_FILE = os.path.join(CONFIG_DIR, 'nazioni_scelte_a_mano.json')
+IGNORED_AUTHORS_FILE = os.path.join(CONFIG_DIR, 'autori_ignorati.json')
+UNDO_FILE = os.path.join(DATA_DIR, 'annulla.json')
+LOG_FILE = os.path.join(DATA_DIR, 'registro.txt')
+MAX_UNDO = 30
+MAX_BACKUPS = 30
+USER_AGENT = 'GestoreTagCalibre/1.1 (strumento personale per Calibre)'
+# Funzione chiamata quando il server chiede di aspettare (impostata dall'interfaccia).
+on_wait = None
+
+
+def user_agent():
+    """Wikimedia chiede un contatto nello User-Agent: se l'utente ne ha messo uno
+    in config.json (chiave "contatto") lo aggiungiamo, ottenendo limiti più larghi."""
+    contact = load_json(CONFIG_FILE, {}).get('contatto', '').strip()
+    return f'GestoreTagCalibre/1.1 ({contact})' if contact else USER_AGENT
+
+
+def _wait(seconds, why):
+    if on_wait:
+        on_wait(f'{why}: attendo {int(seconds)} secondi…')
+    time.sleep(seconds)
+
+# Nomi di nazione (in italiano) riconosciuti come "tag di nazione".
+COUNTRIES = set('''
+Afghanistan|Albania|Algeria|Andorra|Angola|Arabia Saudita|Argentina|Armenia|
+Australia|Austria|Azerbaigian|Bahamas|Bahrein|Bangladesh|Barbados|Belgio|
+Belize|Benin|Bielorussia|Bolivia|Bosnia ed Erzegovina|Botswana|Brasile|
+Bulgaria|Burkina Faso|Burundi|Cambogia|Camerun|Canada|Capo Verde|Ciad|Cile|
+Cina|Cipro|Colombia|Congo|Corea del Nord|Corea del Sud|Costa d'Avorio|
+Costa Rica|Croazia|Cuba|Danimarca|Ecuador|Egitto|El Salvador|
+Emirati Arabi Uniti|Eritrea|Estonia|Etiopia|Filippine|Finlandia|Francia|
+Gabon|Galles|Georgia|Germania|Ghana|Giamaica|Giappone|Giordania|Grecia|
+Guatemala|Guinea|Haiti|Honduras|India|Indonesia|Inghilterra|Iran|Iraq|
+Irlanda|Irlanda del Nord|Islanda|Israele|Italia|Kazakistan|Kenya|Kosovo|
+Kuwait|Laos|Lettonia|Libano|Liberia|Libia|Liechtenstein|Lituania|
+Lussemburgo|Macedonia del Nord|Madagascar|Malaysia|Malesia|Mali|Malta|
+Marocco|Messico|Moldavia|Monaco|Mongolia|Montenegro|Mozambico|Namibia|
+Nepal|Nicaragua|Niger|Nigeria|Norvegia|Nuova Zelanda|Paesi Bassi|Pakistan|
+Palestina|Panama|Paraguay|Perù|Polonia|Portogallo|Qatar|Regno Unito|
+Repubblica Ceca|Repubblica Dominicana|Romania|Ruanda|Russia|San Marino|
+Scozia|Senegal|Serbia|Singapore|Siria|Slovacchia|Slovenia|Somalia|Spagna|
+Sri Lanka|Stati Uniti|Sudafrica|Sudan|Svezia|Svizzera|Taiwan|Tanzania|
+Thailandia|Tunisia|Turchia|Ucraina|Uganda|Ungheria|Uruguay|Uzbekistan|
+Venezuela|Vietnam|Yemen|Zambia|Zimbabwe
+'''.replace('\n', '').split('|'))
+
+# Nomi Wikidata (storici o lunghi) -> nome usato nei tag.
+COUNTRY_ALIASES = {
+    "Stati Uniti d'America": 'Stati Uniti',
+    'Regno Unito di Gran Bretagna e Irlanda del Nord': 'Regno Unito',
+    'Regno Unito di Gran Bretagna e Irlanda': 'Regno Unito',
+    'Regno di Gran Bretagna': 'Regno Unito',
+    "Regno d'Inghilterra": 'Inghilterra',
+    'Regno di Scozia': 'Scozia',
+    "Regno d'Italia": 'Italia',
+    'Regno di Sardegna': 'Italia',
+    'Unione Sovietica': 'Russia',
+    'Impero russo': 'Russia',
+    'Repubblica Socialista Federativa Sovietica Russa': 'Russia',
+    'Germania Ovest': 'Germania',
+    'Germania Est': 'Germania',
+    'Repubblica di Weimar': 'Germania',
+    'Germania nazista': 'Germania',
+    'Impero tedesco': 'Germania',
+    'Repubblica Federale di Germania': 'Germania',
+    'Repubblica Democratica Tedesca': 'Germania',
+    "Repubblica d'Irlanda": 'Irlanda',
+    'Stato Libero d\'Irlanda': 'Irlanda',
+    'Repubblica Popolare Cinese': 'Cina',
+    'Repubblica di Cina': 'Taiwan',
+    'Impero austro-ungarico': 'Austria',
+    'Austria-Ungheria': 'Austria',
+    'Cecoslovacchia': 'Repubblica Ceca',
+    'Cechia': 'Repubblica Ceca',
+    'Jugoslavia': 'Serbia',
+    'Regno dei Paesi Bassi': 'Paesi Bassi',
+    'Olanda': 'Paesi Bassi',
+    'Regno di Svezia': 'Svezia',
+    'Regno di Norvegia': 'Norvegia',
+    'Regno di Danimarca': 'Danimarca',
+    'Regno di Spagna': 'Spagna',
+    'Spagna franchista': 'Spagna',
+    'Seconda Repubblica spagnola': 'Spagna',
+    'Impero ottomano': 'Turchia',
+    'Impero giapponese': 'Giappone',
+    'Unione Sudafricana': 'Sudafrica',
+    'Repubblica del Sudafrica': 'Sudafrica',
+    'Raj britannico': 'India',
+    'Dominion della Nuova Zelanda': 'Nuova Zelanda',
+    'Dominion del Canada': 'Canada',
+}
+
+# Occupazioni Wikidata legate alla scrittura (per scegliere la persona giusta).
+WRITER_OCCUPATIONS = {
+    'Q36180', 'Q6625963', 'Q49757', 'Q482980', 'Q1930187', 'Q4853732',
+    'Q28389', 'Q18844224', 'Q214917', 'Q11774202', 'Q3579035', 'Q1607826',
+    'Q15949613', 'Q12144794', 'Q18939491', 'Q333634', 'Q1622272', 'Q201788',
+    'Q4964182', 'Q15980158', 'Q23116131', 'Q1371925', 'Q37226', 'Q16533',
+}
+WRITER_WORDS = ('scritt', 'romanz', 'giornalist', 'poet', 'saggist', 'autore',
+                'autrice', 'writer', 'author', 'novelist', 'journalist', 'poet')
+
+
+# ---------------------------------------------------------------- utilità
+
+def load_json(path, default):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def calibre_library_from_prefs():
+    prefs = load_json(os.path.expanduser('~/.config/calibre/global.py.json'), {})
+    return prefs.get('library_path') or ''
+
+
+def calibre_gui_running():
+    """True se l'interfaccia di Calibre (non questa app) è aperta."""
+    me = os.getpid()
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                argv = f.read().split(b'\0')
+        except OSError:
+            continue
+        if argv and os.path.basename(argv[0].decode(errors='replace')) == 'calibre':
+            return True
+    return False
+
+
+def norm_key(name):
+    s = unicodedata.normalize('NFKD', name)
+    s = ''.join(c for c in s if not unicodedata.combining(c)).lower()
+    s = ''.join(c if c.isalnum() else ' ' for c in s)
+    return ' '.join(sorted(s.split()))
+
+
+def find_similar_groups(names, threshold=0.88):
+    """names: {id: nome}. Restituisce gruppi (liste di id) di nomi simili."""
+    keys = {i: norm_key(n) for i, n in names.items()}
+    parent = {i: i for i in names}
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(a, b):
+        parent[find(a)] = find(b)
+
+    by_key = {}
+    for i, k in keys.items():
+        by_key.setdefault(k, []).append(i)
+    for ids in by_key.values():
+        for other in ids[1:]:
+            union(ids[0], other)
+    items = sorted(by_key.items())
+    for a in range(len(items)):
+        ka, ida = items[a]
+        sm = difflib.SequenceMatcher(None, ka)
+        for b in range(a + 1, len(items)):
+            kb, idb = items[b]
+            if abs(len(ka) - len(kb)) > max(3, len(ka) // 4):
+                continue
+            sm.set_seq2(kb)
+            if sm.real_quick_ratio() >= threshold and sm.quick_ratio() >= threshold \
+                    and sm.ratio() >= threshold:
+                union(ida[0], idb[0])
+    groups = {}
+    for i in names:
+        groups.setdefault(find(i), []).append(i)
+    return [sorted(g, key=lambda i: names[i].lower())
+            for g in groups.values() if len(g) > 1]
+
+
+# ---------------------------------------------------------------- libreria
+
+class Library:
+    def __init__(self, path):
+        from calibre.library import db
+        self.path = path
+        self._legacy = db(path)
+        self.cache = self._legacy.new_api
+
+    def close(self):
+        try:
+            self._legacy.close()
+        except Exception:
+            pass
+
+    def backup(self):
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+        dest = os.path.join(BACKUP_DIR, f'metadata-{stamp}.db')
+        shutil.copy2(os.path.join(self.path, 'metadata.db'), dest)
+        old = sorted(f for f in os.listdir(BACKUP_DIR) if f.startswith('metadata-'))
+        for f in old[:-MAX_BACKUPS]:
+            os.remove(os.path.join(BACKUP_DIR, f))
+        return dest
+
+    def items(self, field):
+        names = self.cache.get_id_map(field)
+        counts = self.cache.get_usage_count_by_id(field)
+        return {i: (n, counts.get(i, 0)) for i, n in names.items()}
+
+    def books_for(self, field, item_id):
+        return self.cache.books_for_field(field, item_id)
+
+    def book_label(self, book_id):
+        title = self.cache.field_for('title', book_id)
+        authors = ', '.join(self.cache.field_for('authors', book_id) or ())
+        return f'{title} — {authors}'
+
+    def author_sorts(self):
+        data = self.cache.author_data()
+        return {i: d.get('sort', '') for i, d in data.items()}
+
+    def tags_of(self, book_id):
+        return tuple(self.cache.field_for('tags', book_id) or ())
+
+    def rename(self, field, mapping):
+        self.cache.rename_items(field, mapping)
+
+    def remove_tags(self, ids):
+        return self.cache.remove_items('tags', ids)
+
+    def set_author_sort(self, mapping):
+        self.cache.set_sort_for_authors(mapping)
+
+    def set_tags(self, changes):
+        """changes: {id_libro: tupla di tag completa}"""
+        if changes:
+            self.cache.set_field('tags', changes)
+        return len(changes)
+
+    def snapshot(self):
+        """Tag, autori e ordinamenti attuali: servono per poter annullare."""
+        ids = self.cache.all_book_ids()
+        return {
+            'tags': {b: tuple(v or ()) for b, v in self.cache.all_field_for('tags', ids).items()},
+            'authors': {b: tuple(v or ()) for b, v in
+                        self.cache.all_field_for('authors', ids).items()},
+            'sorts': {d['name']: d.get('sort', '') for d in self.cache.author_data().values()},
+        }
+
+    def add_tags(self, book_to_new_tags):
+        changes = {}
+        for bid, new in book_to_new_tags.items():
+            cur = self.tags_of(bid)
+            low = {t.lower() for t in cur}
+            add = [t for t in new if t.lower() not in low]
+            if add:
+                changes[bid] = cur + tuple(add)
+        if changes:
+            self.cache.set_field('tags', changes)
+        return len(changes)
+
+
+# ---------------------------------------------------------------- Wikidata
+
+def api_get(host, params):
+    """Chiamata alle API MediaWiki (Wikidata o Wikipedia) con attese e tentativi."""
+    params = dict(params, format='json', maxlag='5')
+    url = f'https://{host}/w/api.php?' + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={'User-Agent': user_agent()})
+    attempts = 8
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = json.loads(r.read().decode('utf-8'))
+            err = data.get('error')
+            if err:
+                code = err.get('code', '')
+                if code in ('maxlag', 'ratelimited', 'cirrussearch-too-busy-error') \
+                        and attempt < attempts - 1:
+                    _wait(5 * (attempt + 1), f'{host} è occupato')
+                    continue
+                raise RuntimeError(f"{host}: {err.get('info', code)}")
+            time.sleep(0.4)   # ritmo gentile verso i server Wikimedia
+            return data
+        except urllib.error.HTTPError as e:
+            if attempt == attempts - 1 or e.code not in (429, 500, 502, 503, 504):
+                raise
+            try:
+                wait = int(e.headers.get('Retry-After', ''))
+            except ValueError:
+                wait = 0
+            _wait(max(wait, 5 * (attempt + 1)), f'{host} chiede di rallentare')
+        except OSError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f'{host} non risponde')
+
+
+def wd_get(params):
+    return api_get('www.wikidata.org', params)
+
+
+def claim_ids(entity, prop):
+    out = []
+    claims = entity.get('claims', {}).get(prop, [])
+    preferred = [c for c in claims if c.get('rank') == 'preferred']
+    for c in preferred or claims:
+        if c.get('rank') == 'deprecated':
+            continue
+        v = c.get('mainsnak', {}).get('datavalue', {}).get('value')
+        if isinstance(v, dict) and 'id' in v:
+            out.append(v['id'])
+    return out
+
+
+def lang_value(d, key):
+    vals = d.get(key, {})
+    for lang in ('it', 'en'):
+        if lang in vals:
+            return vals[lang]['value']
+    return ''
+
+
+_country_label_cache = {}
+
+
+def country_labels(qids):
+    missing = [q for q in qids if q not in _country_label_cache]
+    for i in range(0, len(missing), 50):
+        data = wd_get({'action': 'wbgetentities', 'ids': '|'.join(missing[i:i + 50]),
+                       'props': 'labels', 'languages': 'it|en'})
+        for q, e in data.get('entities', {}).items():
+            _country_label_cache[q] = lang_value(e, 'labels') or q
+    return [_country_label_cache.get(q, q) for q in qids]
+
+
+def normalize_country(label):
+    return COUNTRY_ALIASES.get(label, label)
+
+
+def same_person_name(author, entity):
+    """Il nome dell'autore corrisponde all'etichetta della persona trovata?"""
+    want = set(norm_key(author).split())
+    if not want:
+        return False
+    for lab in entity.get('labels', {}).values():
+        have = set(norm_key(lab['value']).split())
+        if len(want & have) >= min(2, len(want)):
+            return True
+    return False
+
+
+def best_person(qids, author=None):
+    """Tra gli elementi Wikidata dati sceglie la persona più probabile.
+    Restituisce (entità, punteggio) oppure (None, -1)."""
+    if not qids:
+        return None, -1
+    data = wd_get({'action': 'wbgetentities', 'ids': '|'.join(qids[:50]),
+                   'props': 'claims|descriptions|labels', 'languages': 'it|en'})
+    best, best_score = None, -1
+    for rank, qid in enumerate(qids):
+        e = data.get('entities', {}).get(qid)
+        if not e or 'Q5' not in claim_ids(e, 'P31'):
+            continue
+        if author and not same_person_name(author, e):
+            continue
+        score = 0
+        if WRITER_OCCUPATIONS & set(claim_ids(e, 'P106')):
+            score += 3
+        desc = lang_value(e, 'descriptions').lower()
+        if any(w in desc for w in WRITER_WORDS):
+            score += 2
+        if claim_ids(e, 'P27'):
+            score += 1
+        score -= rank * 0.1
+        if score > best_score:
+            best, best_score = e, score
+    return best, best_score
+
+
+def make_info(entity, score, source):
+    countries = []
+    for lab in country_labels(claim_ids(entity, 'P27')):
+        c = normalize_country(lab)
+        if c not in countries:
+            countries.append(c)
+    return {'found': True, 'v': 2, 'qid': entity['id'], 'source': source,
+            'label': lang_value(entity, 'labels'),
+            'desc': lang_value(entity, 'descriptions'), 'countries': countries,
+            'writer': score >= 3}
+
+
+def wikipedia_qids(lang, query, limit=4):
+    """Cerca su Wikipedia e restituisce gli elementi Wikidata delle pagine
+    trovate (una sola richiesta: ricerca + collegamento a Wikidata)."""
+    res = api_get(f'{lang}.wikipedia.org', {
+        'action': 'query', 'generator': 'search', 'gsrsearch': query,
+        'gsrlimit': str(limit), 'gsrnamespace': '0',
+        'prop': 'pageprops', 'ppprop': 'wikibase_item', 'redirects': '1'})
+    pages = sorted(res.get('query', {}).get('pages', {}).values(),
+                   key=lambda p: p.get('index', 99))
+    out = []
+    for p in pages:
+        q = p.get('pageprops', {}).get('wikibase_item')
+        if q and q not in out:
+            out.append(q)
+    return out
+
+
+def short_title(title):
+    """Titolo del libro accorciato per la ricerca (senza sottotitolo)."""
+    t = title.split(':')[0].split(' - ')[0].strip()
+    return ' '.join(t.split()[:6])
+
+
+def is_good(info):
+    return info.get('found') and info.get('writer') and info.get('countries')
+
+
+def lookup_author(name, titles=()):
+    """Cerca la nazionalità dell'autore: prima Wikidata per nome, poi
+    Wikipedia (italiana e inglese) per nome + titolo di un suo libro."""
+    fallback = {'found': False, 'v': 2}
+    tried = set()
+
+    res = wd_get({'action': 'wbsearchentities', 'search': name, 'language': 'it',
+                  'uselang': 'it', 'type': 'item', 'limit': '7'})
+    ids = [r['id'] for r in res.get('search', [])]
+    tried.update(ids)
+    e, score = best_person(ids)
+    if e is not None:
+        info = make_info(e, score, 'Wikidata')
+        if is_good(info):
+            return info
+        fallback = info
+
+    titles = [short_title(t) for t in titles if t and t.strip()][:2]
+    queries = [('it', f'{name} {t}') for t in titles[:1]]
+    queries.append(('it', f'{name} scrittore'))
+    queries.append(('en', f'{name} writer'))
+    for lang, q in queries:
+        qids = [x for x in wikipedia_qids(lang, q) if x not in tried]
+        tried.update(qids)
+        e, score = best_person(qids, author=name)
+        if e is None:
+            continue
+        info = make_info(e, score, f'Wikipedia {lang}')
+        if is_good(info):
+            return info
+        if not fallback.get('found') or (info['countries'] and not fallback.get('countries')):
+            fallback = info
+    return fallback
+
+
+def needs_lookup(info):
+    """Va (ri)cercato? I risultati vecchi senza nazione si riprovano con Wikipedia."""
+    if info is None:
+        return True
+    return info.get('v', 1) < 2 and not is_good(info)
+
+
+class LookupWorker(QThread):
+    progress = pyqtSignal(int, int)
+    result = pyqtSignal(int, dict)
+    failed = pyqtSignal(str)
+    waiting = pyqtSignal(str)
+
+    def __init__(self, authors, cache):
+        super().__init__()
+        self.authors = authors   # lista di (id, nome, titoli)
+        self.cache = cache
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        global on_wait
+        on_wait = self.waiting.emit
+        try:
+            self._run()
+        finally:
+            on_wait = None
+
+    def _run(self):
+        total = len(self.authors)
+        for n, (aid, name, titles) in enumerate(self.authors, 1):
+            if self._stop:
+                break
+            info = self.cache.get(name)
+            if needs_lookup(info):
+                try:
+                    info = lookup_author(name, titles)
+                except Exception as e:
+                    self.failed.emit(f'{name}: {e}')
+                    info = None
+                if info is not None:
+                    self.cache[name] = info
+                    if n % 20 == 0:
+                        save_json(WIKIDATA_CACHE, self.cache)
+            if info is not None:
+                self.result.emit(aid, info)
+            self.progress.emit(n, total)
+        save_json(WIKIDATA_CACHE, self.cache)
+
+
+# ---------------------------------------------------------------- pulizia autori
+
+# Nomi propri comuni (senza accenti, minuscoli): servono a capire se un nome
+# è scritto «Cognome Nome» invece di «Nome Cognome».
+GIVEN_NAMES = set('''
+adele adriana adriano agnese agostino alberto alba alessandra alessandro alessia
+alex alfredo alice alicia alison amanda amelie amy ana andrea andrew angela angelo
+anita anna anne annie antonella antonio arianna arthur barbara beatrice benedetta
+benjamin bernard bianca bill bjorn brian bruno camilla carla carlo carlos carmen
+carol caroline caterina catherine cecilia charles charlotte chiara chris christian
+christine christopher cinzia clara claudia claudio clive cristina daniel daniela
+daniele dario david davide deborah denis diana diego dominique donato donna
+dorothy douglas edoardo edward elena eleonora elisa elisabetta elizabeth ella ellen
+emanuele emily emma enrico enzo eric erica erika ernest ernesto eugenio eva fabio
+fabrizio federica federico felice filippo fiona flavia francesca francesco franco
+frank fred gabriele gabriella george georges gerard giacomo gianluca gianni giorgia
+giorgio giovanna giovanni giulia giuliano giulio giuseppe grace graham greta guido
+gunnar hans harry helen henning henri henry hugh ian ilaria irene isabel isabella
+jack jacques james jan jane janet jean jeff jeffery jennifer jessica jo joan joe
+johan john jonathan jorge jose joseph juan julia julian julie karen karin kate
+katherine kathy ken kevin lars laura lauren lea leonardo lisa lorenzo louis luca
+lucia luciano lucinda lucy luigi luis maria marina mario mark marco margaret
+margherita maria mariano marta martin martina mary massimo matteo mattia maurizio
+mauro max michael michela michele michel monica nadia natalia neil nicola nicolas
+nicole nora oliver olivia orhan oscar paola paolo patricia patrick paul paula peter
+philip philippe pier pierre piero pietro rachel raffaele raymond rebecca riccardo
+richard rita robert roberta roberto rosa rosella rossella ruth sabrina sally samuel
+sandra sandro sara sarah sebastian serena sergio silvana silvia simon simona simone
+sofia sophie stefania stefano stephen stieg susan suzanne teresa thomas tim tom
+tommaso tracy umberto valentina valeria valerio vanessa veronica victor vincent
+vincenzo virginia vittoria vittorio walter william yrsa
+'''.split())
+# Nomi propri che sono spesso anche cognomi: non bastano per dire che un nome è invertito.
+AMBIGUOUS_NAMES = set('''
+douglas james martin graham benjamin thomas henry george paul lewis howard scott grant
+francis harris jackson morgan taylor wilson allen arthur bernard clark davis gordon
+herbert lane lee marshall mitchell murray nelson owen russell simon stanley stewart
+vincent walter wallace warren wayne wells
+'''.split())
+SKIP_AUTHORS = {'autori vari', 'aa vv', 'aavv', 'unknown', 'sconosciuto', 'anonimo',
+                'various', 'vari'}
+TITLE_ABBR = {'jr.', 'sr.', 'st.', 'dr.', 'mr.', 'mrs.', 'ms.', 'prof.', 'sir.'}
+
+
+def plain(word):
+    s = unicodedata.normalize('NFKD', word)
+    return ''.join(c for c in s if not unicodedata.combining(c)).lower().strip('.,')
+
+
+def has_diacritics(name):
+    return any(unicodedata.combining(c) for c in unicodedata.normalize('NFKD', name))
+
+
+def smart_cap(word):
+    def cap(p):
+        if not p:
+            return p
+        if p.startswith('mc') and len(p) > 2:
+            return 'Mc' + p[2].upper() + p[3:]
+        return p[0].upper() + p[1:]
+    return '-'.join("'".join(cap(x) for x in part.split("'")) for part in word.split('-'))
+
+
+def clean_author_name(name, first_tokens=frozenset()):
+    """Restituisce (nome corretto, [motivi], sicuro?).
+    first_tokens: parole che nella libreria compaiono come primo nome di altri autori."""
+    reasons, sure = [], True
+    new = ' '.join(name.split())
+    if new != name:
+        reasons.append('spazi in più')
+    if new.count(',') == 1:
+        a, b = (x.strip() for x in new.split(','))
+        if a and b:
+            new = f'{b} {a}'
+            reasons.append('scritto «Cognome, Nome»')
+    stripped = new.strip(' ,;:._-')
+    if stripped != new:
+        new = stripped
+        reasons.append('punteggiatura ai bordi')
+    toks = []
+    for t in new.split():
+        if (len(t) > 2 and t.endswith('.') and t[:-1].isalpha()
+                and t.lower() not in TITLE_ABBR):
+            t = t[:-1]
+            reasons.append(f'punto dopo «{t}»')
+        toks.append(t)
+    new = ' '.join(toks)
+    fixed = re.sub(r'\b([A-Z])\.(?=[A-Z])', r'\1. ', new)            # M.J. -> M. J.
+    words = fixed.split()
+    for i, w in enumerate(words[:-1]):                                 # Otto B Kraus
+        if len(w) == 1 and w.isalpha() and w.isupper():
+            words[i] = w + '.'
+    fixed = ' '.join(words)
+    if fixed != new:
+        new = fixed
+        reasons.append('iniziali')
+    letters = [c for c in new if c.isalpha()]
+    if len(letters) > 3 and (all(c.isupper() for c in letters) or
+                             all(c.islower() for c in letters)):
+        new = ' '.join(smart_cap(w.lower()) for w in new.split())
+        reasons.append('maiuscole/minuscole')
+    words = new.split()
+    if len(words) == 2:
+        first, last = plain(words[0]), plain(words[1])
+        if (last in GIVEN_NAMES and last not in AMBIGUOUS_NAMES
+                and first not in GIVEN_NAMES and first not in first_tokens):
+            new = f'{words[1]} {words[0]}'
+            reasons.append('forse «Cognome Nome»')
+            sure = False
+    return new, reasons, sure
+
+
+def name_order_score(name):
+    w = name.split()
+    if len(w) < 2:
+        return 0
+    return (plain(w[0]) in GIVEN_NAMES) - (plain(w[-1]) in GIVEN_NAMES)
+
+
+def author_cleanup_proposals(authors):
+    """authors: {id: (nome, libri)}. Restituisce una lista di proposte:
+    dict(id, name, books, target, reasons, sure, merge_with)."""
+    # Parole usate come nome proprio da almeno 2 autori nella libreria
+    counts = {}
+    for name, _ in authors.values():
+        w = name.split()
+        if len(w) >= 2:
+            counts[plain(w[0])] = counts.get(plain(w[0]), 0) + 1
+    first_tokens = frozenset(t for t, c in counts.items() if c >= 2)
+    cleaned = {}
+    for aid, (name, cnt) in authors.items():
+        if norm_key(name) in SKIP_AUTHORS:
+            cleaned[aid] = (name, [], True)
+        else:
+            cleaned[aid] = clean_author_name(name, first_tokens)
+    # gruppi con lo stesso nome (ignorando accenti, maiuscole, ordine, punteggiatura)
+    groups = {}
+    for aid, (new, _, _) in cleaned.items():
+        groups.setdefault(norm_key(new), []).append(aid)
+
+    def best_of(ids):
+        return max(ids, key=lambda i: (name_order_score(cleaned[i][0]),
+                                       has_diacritics(cleaned[i][0]),
+                                       authors[i][1], -len(cleaned[i][0])))
+
+    target = {aid: cleaned[aid][0] for aid in authors}
+    extra = {aid: [] for aid in authors}
+    sure = {aid: cleaned[aid][2] for aid in authors}
+    for ids in groups.values():
+        if len(ids) > 1:
+            b = best_of(ids)
+            for i in ids:
+                if i != b:
+                    target[i] = cleaned[b][0]
+                    extra[i].append('doppione')
+                    sure[i] = True
+            target[b] = cleaned[b][0]
+    # nomi solo simili (es. una lettera diversa): proposti ma da controllare
+    done = {i for ids in groups.values() if len(ids) > 1 for i in ids}
+    reps = {ids[0]: target[ids[0]] for ids in groups.values()}
+    for g in find_similar_groups(reps, threshold=0.9):
+        if all(i in done for i in g):
+            continue
+        b = max(g, key=lambda i: (has_diacritics(target[i]), authors[i][1]))
+        for i in g:
+            if i != b and target[i] != target[b]:
+                target[i] = target[b]
+                extra[i].append('nome simile')
+                sure[i] = False
+    by_name = {n.lower(): (aid, n) for aid, (n, c) in authors.items()}
+    out = []
+    for aid, (name, cnt) in authors.items():
+        if target[aid] == name:
+            continue
+        other = by_name.get(target[aid].lower())
+        merge_with = other[1] if other and other[0] != aid else ''
+        reasons = cleaned[aid][1] + extra[aid]
+        if 'doppione' in reasons and 'forse «Cognome Nome»' in reasons:
+            reasons = [x for x in reasons if x not in ('doppione', 'forse «Cognome Nome»')]
+            reasons.insert(0, 'doppione con nome e cognome invertiti')
+        out.append({'id': aid, 'name': name, 'books': cnt, 'target': target[aid],
+                    'reasons': reasons, 'sure': sure[aid],
+                    'merge_with': merge_with})
+    return sorted(out, key=lambda p: (not p['sure'], p['name'].lower()))
+
+
+# ---------------------------------------------------------------- interfaccia
+
+def num_item(value):
+    it = QTableWidgetItem()
+    it.setData(Qt.ItemDataRole.DisplayRole, int(value))
+    it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+    return it
+
+
+def text_item(text, editable=False, data=None):
+    it = QTableWidgetItem(text)
+    if not editable:
+        it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+    if data is not None:
+        it.setData(Qt.ItemDataRole.UserRole, data)
+    return it
+
+
+class SimilarDialog(QDialog):
+    """Mostra gruppi di nomi simili e permette di unirli."""
+
+    def __init__(self, parent, title, groups, names):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(560, 520)
+        self.merges = []   # lista di (ids, nome_finale)
+        self.names = names
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(
+            'Gruppi di nomi simili. Seleziona un gruppo e premi «Unisci gruppo».\n'
+            'Le unioni vengono eseguite quando premi OK.'))
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(['Nome', 'Libri'])
+        for g in groups:
+            top = QTreeWidgetItem([f'{len(g)} nomi simili', ''])
+            top.setData(0, Qt.ItemDataRole.UserRole, g)
+            for i in g:
+                n, c = names[i]
+                QTreeWidgetItem(top, [n, str(c)])
+            self.tree.addTopLevelItem(top)
+            top.setExpanded(True)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(self.tree)
+        self.planned = QLabel('Nessuna unione pianificata.')
+        lay.addWidget(self.planned)
+        row = QHBoxLayout()
+        b = QPushButton('Unisci gruppo…')
+        b.clicked.connect(self.merge_group)
+        row.addWidget(b)
+        row.addStretch()
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                              QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        row.addWidget(bb)
+        lay.addLayout(row)
+
+    def merge_group(self):
+        it = self.tree.currentItem()
+        if it is None:
+            return
+        if it.parent() is not None:
+            it = it.parent()
+        g = it.data(0, Qt.ItemDataRole.UserRole)
+        if not g:
+            return
+        opts = sorted((self.names[i][0] for i in g),
+                      key=lambda n: -max(c for nn, c in (self.names[i] for i in g) if nn == n))
+        target, ok = QInputDialog.getItem(self, 'Unisci', 'Nome da tenere:', opts, 0, True)
+        if ok and target.strip():
+            self.merges.append((g, target.strip()))
+            it.setText(0, f'→ unito in «{target.strip()}»')
+            it.setData(0, Qt.ItemDataRole.UserRole, None)
+            self.planned.setText(f'Unioni pianificate: {len(self.merges)}')
+
+
+class ItemsTab(QWidget):
+    """Scheda generica per tag o autori."""
+
+    def __init__(self, win, field):
+        super().__init__()
+        self.win = win
+        self.field = field
+        self.data = {}
+        self.sorts = {}
+        is_auth = field == 'authors'
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Cerca…')
+        self.search.textChanged.connect(self.apply_filter)
+        top.addWidget(self.search)
+        self.unused_only = None
+        if not is_auth:
+            self.unused_only = QCheckBox('Solo inutilizzati')
+            self.unused_only.toggled.connect(self.apply_filter)
+            top.addWidget(self.unused_only)
+        lay.addLayout(top)
+
+        split = QSplitter()
+        self.table = QTableWidget()
+        cols = ['Autore', 'Ordinamento', 'Libri'] if is_auth else ['Tag', 'Libri']
+        self.table.setColumnCount(len(cols))
+        self.table.setHorizontalHeaderLabels(cols)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(self.show_books)
+        self.table.doubleClicked.connect(lambda _: self.rename())
+        split.addWidget(self.table)
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        self.books_label = QLabel('Libri')
+        self.books_label.setObjectName('section')
+        rl.addWidget(self.books_label)
+        self.books = QListWidget()
+        rl.addWidget(self.books)
+        split.addWidget(right)
+        split.setSizes([520, 420])
+        lay.addWidget(split, 1)
+
+        btns = QHBoxLayout()
+        self.write_buttons = []
+
+        def add(text, slot, write=True):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            btns.addWidget(b)
+            if write:
+                self.write_buttons.append(b)
+            return b
+
+        add('Rinomina…', self.rename)
+        add('Unisci selezionati…', self.merge)
+        if is_auth:
+            add('Modifica ordinamento…', self.edit_sort)
+        else:
+            add('Elimina selezionati', self.delete).setObjectName('danger')
+            add('Elimina inutilizzati', self.delete_unused).setObjectName('danger')
+        add('Trova nomi simili…', self.similar, write=False)
+        btns.addStretch()
+        self.count_label = QLabel()
+        self.count_label.setObjectName('status')
+        btns.addWidget(self.count_label)
+        lay.addLayout(btns)
+
+    # -- dati
+    def reload(self):
+        lib = self.win.lib
+        self.data = lib.items(self.field) if lib else {}
+        self.sorts = lib.author_sorts() if lib and self.field == 'authors' else {}
+        t = self.table
+        t.setSortingEnabled(False)
+        t.setRowCount(len(self.data))
+        for r, (i, (n, c)) in enumerate(sorted(self.data.items(), key=lambda x: x[1][0].lower())):
+            t.setItem(r, 0, text_item(n, data=i))
+            if self.field == 'authors':
+                t.setItem(r, 1, text_item(self.sorts.get(i, '')))
+                t.setItem(r, 2, num_item(c))
+            else:
+                t.setItem(r, 1, num_item(c))
+        t.setSortingEnabled(True)
+        self.apply_filter()
+        self.show_books()
+
+    def apply_filter(self):
+        q = norm_key(self.search.text())
+        unused = self.unused_only is not None and self.unused_only.isChecked()
+        shown = 0
+        cnt_col = self.table.columnCount() - 1
+        for r in range(self.table.rowCount()):
+            name = self.table.item(r, 0).text()
+            hide = bool(q) and not all(w in norm_key(name) for w in q.split())
+            if unused and int(self.table.item(r, cnt_col).data(Qt.ItemDataRole.DisplayRole)) > 0:
+                hide = True
+            self.table.setRowHidden(r, hide)
+            shown += not hide
+        self.count_label.setText(f'{shown} di {len(self.data)}')
+
+    def selected_ids(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        return [self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) for r in rows]
+
+    def show_books(self):
+        self.books.clear()
+        ids = self.selected_ids()
+        if not ids or not self.win.lib:
+            self.books_label.setText('Libri (seleziona una voce)')
+            return
+        bids = set()
+        for i in ids:
+            bids |= self.win.lib.books_for(self.field, i)
+        labels = sorted(self.win.lib.book_label(b) for b in bids)
+        self.books.addItems(labels)
+        self.books_label.setText(f'Libri: {len(labels)}')
+
+    def affected_books(self, ids):
+        bids = set()
+        for i in ids:
+            bids |= self.win.lib.books_for(self.field, i)
+        return len(bids)
+
+    # -- azioni
+    def rename(self):
+        ids = self.selected_ids()
+        if len(ids) != 1:
+            if len(ids) > 1:
+                return self.merge()
+            return
+        old = self.data[ids[0]][0]
+        new, ok = QInputDialog.getText(self, 'Rinomina', f'Nuovo nome per «{old}»:', text=old)
+        new = new.strip()
+        if not ok or not new or new == old:
+            return
+        existing = [n for n, _ in self.data.values() if n.lower() == new.lower() and n != old]
+        extra = f'\n«{existing[0]}» esiste già: le due voci verranno unite.' if existing else ''
+        if self.win.confirm(f'Rinominare «{old}» in «{new}»?\n'
+                            f'Libri modificati: {self.affected_books(ids)}{extra}'):
+            self.win.write(lambda lib: lib.rename(self.field, {ids[0]: new}),
+                           f'{self.kind()}: rinominato «{old}» in «{new}»')
+
+    def merge(self):
+        ids = self.selected_ids()
+        if len(ids) < 2:
+            QMessageBox.information(self, 'Unisci', 'Seleziona almeno due voci (Ctrl+clic).')
+            return
+        names = sorted((self.data[i][0] for i in ids), key=lambda n: -max(
+            c for nn, c in (self.data[i] for i in ids) if nn == n))
+        target, ok = QInputDialog.getItem(self, 'Unisci', 'Nome finale:', names, 0, True)
+        target = target.strip()
+        if not ok or not target:
+            return
+        mapping = {i: target for i in ids if self.data[i][0] != target}
+        if self.win.confirm(f'Unire {len(ids)} voci in «{target}»?\n'
+                            f'Libri modificati: {self.affected_books(ids)}'):
+            self.win.write(lambda lib: lib.rename(self.field, mapping),
+                           f'{self.kind()}: uniti {len(ids)} in «{target}»')
+
+    def delete(self):
+        ids = self.selected_ids()
+        if not ids:
+            return
+        names = ', '.join(self.data[i][0] for i in ids[:10]) + ('…' if len(ids) > 10 else '')
+        if self.win.confirm(f'Eliminare {len(ids)} tag ({names}) da tutti i libri?\n'
+                            f'Libri modificati: {self.affected_books(ids)}'):
+            self.win.write(lambda lib: lib.remove_tags(ids), f'Tag: eliminati {names}')
+
+    def delete_unused(self):
+        ids = [i for i, (n, c) in self.data.items() if c == 0]
+        if not ids:
+            QMessageBox.information(self, 'Elimina', 'Non ci sono tag inutilizzati.')
+            return
+        names = ', '.join(sorted(self.data[i][0] for i in ids))
+        if self.win.confirm(f'Eliminare {len(ids)} tag non usati da nessun libro?\n\n{names}'):
+            self.win.write(lambda lib: lib.remove_tags(ids),
+                           f'Tag: eliminati {len(ids)} tag inutilizzati')
+
+    def edit_sort(self):
+        ids = self.selected_ids()
+        if len(ids) != 1:
+            return
+        i = ids[0]
+        new, ok = QInputDialog.getText(self, 'Ordinamento autore',
+                                       f'Ordinamento per «{self.data[i][0]}»:',
+                                       text=self.sorts.get(i, ''))
+        if ok and new.strip() and new.strip() != self.sorts.get(i):
+            self.win.write(lambda lib: lib.set_author_sort({i: new.strip()}),
+                           f'Autori: ordinamento di «{self.data[i][0]}» → «{new.strip()}»')
+
+    def similar(self):
+        names = {i: n for i, (n, c) in self.data.items()}
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            groups = find_similar_groups(names)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not groups:
+            QMessageBox.information(self, 'Nomi simili', 'Nessun nome simile trovato.')
+            return
+        d = SimilarDialog(self, 'Nomi simili', groups, self.data)
+        if d.exec() != QDialog.DialogCode.Accepted or not d.merges:
+            return
+        if self.win.read_only():
+            return
+        mapping = {}
+        for g, target in d.merges:
+            for i in g:
+                if self.data[i][0] != target:
+                    mapping[i] = target
+        if mapping:
+            self.win.write(lambda lib: lib.rename(self.field, mapping),
+                           f'{self.kind()}: unite {len(d.merges)} coppie di nomi simili')
+
+    def kind(self):
+        return 'Autori' if self.field == 'authors' else 'Tag'
+
+    def set_writable(self, ok):
+        for b in self.write_buttons:
+            b.setEnabled(ok)
+
+
+class CountryDelegate(QStyledItemDelegate):
+    """Menu a tendina (con scrittura libera) per scegliere la nazione."""
+
+    def __init__(self, parent, names_fn):
+        super().__init__(parent)
+        self.names_fn = names_fn
+
+    def createEditor(self, parent, option, index):
+        cb = QComboBox(parent)
+        cb.setEditable(True)
+        cb.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        cb.addItems([''] + self.names_fn())
+        cb.setMaxVisibleItems(20)
+        cb.completer().setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        return cb
+
+    def setEditorData(self, editor, index):
+        editor.setCurrentText(index.data() or '')
+
+    def setModelData(self, editor, model, index):
+        model.setData(index, editor.currentText().strip())
+
+
+class NationalityTab(QWidget):
+    (COL_CHECK, COL_AUTHOR, COL_BOOKS, COL_MISSING, COL_HAS, COL_SOURCE, COL_PROP,
+     COL_OTHER) = range(8)
+    MODES = ['Autori senza nazione nei tag',
+             'Autori con alcuni libri senza nazione',
+             'Autori con nazioni diverse tra i libri',
+             'Tutti gli autori']
+    ROW_FILTERS = ['Tutte le righe', 'Spuntate (da applicare)', 'Da controllare',
+                   'Non trovate', 'Non ancora cercate']
+    STATE_ROLE = Qt.ItemDataRole.UserRole + 1
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.cache = load_json(WIKIDATA_CACHE, {})
+        self.manual = load_json(MANUAL_FILE, {})
+        self.worker = None
+        self.rows = {}    # author_id -> riga
+        self.stats = {}   # author_id -> dati sui libri
+        self._filling = False
+        lay = QVBoxLayout(self)
+        self.intro = QLabel()
+        self.intro.setObjectName('intro')
+        self.intro.setWordWrap(True)
+        lay.addWidget(self.intro)
+
+        opts = QHBoxLayout()
+        opts.addWidget(QLabel('Mostra:'))
+        self.mode = QComboBox()
+        self.mode.addItems(self.MODES)
+        self.mode.currentIndexChanged.connect(self.reload)
+        opts.addWidget(self.mode)
+        opts.addWidget(QLabel('Righe:'))
+        self.row_filter = QComboBox()
+        self.row_filter.addItems(self.ROW_FILTERS)
+        self.row_filter.currentIndexChanged.connect(self.apply_filter)
+        opts.addWidget(self.row_filter)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Cerca autore…')
+        self.search.textChanged.connect(self.apply_filter)
+        opts.addWidget(self.search, 1)
+        lay.addLayout(opts)
+
+        self.table = QTableWidget()
+        self.table.setColumnCount(8)
+        self.table.setHorizontalHeaderLabels(
+            ['Applica', 'Autore', 'Libri', 'Senza nazione', 'Nazione già nei tag',
+             'Da dove arriva la proposta', 'Nazione da usare', 'Altre nazioni'])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked |
+                                   QAbstractItemView.EditTrigger.EditKeyPressed |
+                                   QAbstractItemView.EditTrigger.SelectedClicked)
+        h = self.table.horizontalHeader()
+        h.setSectionResizeMode(self.COL_SOURCE, QHeaderView.ResizeMode.Stretch)
+        for col, wdt in ((self.COL_CHECK, 55), (self.COL_AUTHOR, 190), (self.COL_BOOKS, 45),
+                         (self.COL_MISSING, 95), (self.COL_HAS, 150), (self.COL_PROP, 150),
+                         (self.COL_OTHER, 120)):
+            self.table.setColumnWidth(col, wdt)
+        self.table.setItemDelegateForColumn(self.COL_PROP,
+                                            CountryDelegate(self.table, self.country_names))
+        self.table.cellDoubleClicked.connect(self.open_wikidata)
+        self.table.itemChanged.connect(self.on_item_changed)
+        lay.addWidget(self.table, 1)
+
+        row = QHBoxLayout()
+        self.search_btn = QPushButton('Cerca su Wikidata/Wikipedia')
+        self.search_btn.clicked.connect(self.start_lookup)
+        row.addWidget(self.search_btn)
+        self.stop_btn = QPushButton('Interrompi')
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.stop_lookup)
+        row.addWidget(self.stop_btn)
+        self.progress = QProgressBar()
+        row.addWidget(self.progress)
+        b = QPushButton('Spunta visibili')
+        b.clicked.connect(lambda: self.set_all_checked(True))
+        row.addWidget(b)
+        b = QPushButton('Togli spunte')
+        b.clicked.connect(lambda: self.set_all_checked(False))
+        row.addWidget(b)
+        self.apply_btn = QPushButton()
+        self.apply_btn.setObjectName('primary')
+        self.apply_btn.clicked.connect(self.apply)
+        row.addWidget(self.apply_btn)
+        lay.addLayout(row)
+        self.status = QLabel()
+        self.status.setObjectName('status')
+        lay.addWidget(self.status)
+
+    # -- dati
+    def country_names(self):
+        return sorted(COUNTRIES | set(self.manual.values()), key=str.lower)
+
+    def compute_stats(self):
+        lib = self.win.lib
+        ids = lib.cache.all_book_ids()
+        all_tags = lib.cache.all_field_for('tags', ids)
+        stats = {}
+        for aid, (name, cnt) in lib.items('authors').items():
+            if cnt == 0:
+                continue
+            books = lib.books_for('authors', aid)
+            by_country, missing = {}, 0
+            for b in books:
+                ctags = [t for t in (all_tags.get(b) or ()) if t in COUNTRIES]
+                if not ctags:
+                    missing += 1
+                for t in ctags:
+                    by_country[t] = by_country.get(t, 0) + 1
+            stats[aid] = {'name': name, 'books': books, 'by_country': by_country,
+                          'missing': missing}
+        return stats
+
+    def mode_includes(self, st):
+        m = self.mode.currentIndex()
+        if m == 0:
+            return not st['by_country']
+        if m == 1:
+            return bool(st['by_country']) and st['missing'] > 0
+        if m == 2:
+            return len(st['by_country']) > 1
+        return True
+
+    def reload(self):
+        self._filling = True
+        self.table.setRowCount(0)
+        self.rows = {}
+        m = self.mode.currentIndex()
+        self.intro.setText([
+            'Autori i cui libri non hanno nessun tag di nazione: cerca la nazionalità su '
+            'Wikidata (e su Wikipedia se serve), controlla e applica.',
+            'Autori con alcuni libri già etichettati e altri no: la nazione viene proposta '
+            'dai tag che hai già, senza internet. Verrà aggiunta solo ai libri senza nazione.',
+            'Autori con nazioni diverse tra i loro libri. Spesso è una doppia cittadinanza '
+            'voluta (es. Cile e Stati Uniti): in quel caso lascia la riga senza spunta. '
+            'Per gli errori, spunta e premi «Uniforma»: le altre nazioni verranno tolte '
+            'dai libri di quell\'autore. Con «Cerca» la ricerca online aiuta a scegliere.',
+            'Tutti gli autori. La nazione viene aggiunta solo ai libri che non ne hanno già una.',
+        ][m] + '\nDoppio clic su «Nazione da usare» per sceglierla dal menu: le scelte fatte '
+               'a mano vengono ricordate. Doppio clic sulla proposta Wikidata apre la pagina.')
+        self.apply_btn.setText('Uniforma la nazione nei libri' if m == 2
+                               else 'Aggiungi ai libri senza nazione')
+        if not self.win.lib:
+            self._filling = False
+            return
+        self.stats = self.compute_stats()
+        entries = sorted((aid for aid, st in self.stats.items() if self.mode_includes(st)),
+                         key=lambda a: self.stats[a]['name'].lower())
+        self.table.setRowCount(len(entries))
+        for r, aid in enumerate(entries):
+            st = self.stats[aid]
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            chk.setCheckState(Qt.CheckState.Unchecked)
+            self.table.setItem(r, self.COL_CHECK, chk)
+            self.table.setItem(r, self.COL_AUTHOR, text_item(st['name'], data=aid))
+            self.table.setItem(r, self.COL_BOOKS, num_item(len(st['books'])))
+            self.table.setItem(r, self.COL_MISSING, num_item(st['missing']))
+            has = sorted(st['by_country'].items(), key=lambda x: -x[1])
+            self.table.setItem(r, self.COL_HAS, text_item(
+                ', '.join(f'{c} ({n})' for c, n in has)))
+            self.table.setItem(r, self.COL_SOURCE, text_item(''))
+            self.table.setItem(r, self.COL_PROP, text_item('', editable=True))
+            self.table.setItem(r, self.COL_OTHER, text_item(''))
+            self.rows[aid] = r
+            self.fill_row(aid)
+        self._filling = False
+        self.apply_filter()
+
+    def proposal(self, aid):
+        """Restituisce (nazione, testo fonte, qid, altre, spunta, stato)."""
+        st = self.stats[aid]
+        name = st['name']
+        mode = self.mode.currentIndex()
+        existing = [c for c, _ in sorted(st['by_country'].items(), key=lambda x: -x[1])]
+        info = self.cache.get(name)
+        if name in self.manual:
+            return self.manual[name], 'Scelta a mano', None, '', True, 'manual'
+        if existing:
+            check = len(existing) == 1 and mode != 2
+            state = 'existing' if len(existing) == 1 else 'check'
+            src, qid = 'Dai tag che hai già', None
+            if len(existing) > 1:
+                src = 'Dai tag che hai già (più nazioni: forse doppia cittadinanza)'
+                online = [c for c in (info or {}).get('countries', []) if c in existing]
+                if online:   # la ricerca online decide quale nazione mettere prima
+                    existing = online + [c for c in existing if c not in online]
+                    src = (f"Dai tag + [{info.get('source', 'Wikidata')}] "
+                           f"{info.get('label', '')} – {info.get('desc', '')}")
+                    qid = info.get('qid')
+            return (existing[0], src, qid, ', '.join(existing[1:]), check, state)
+        if info and info.get('found'):
+            countries = info.get('countries', [])
+            prop = countries[0] if countries else ''
+            warn = '' if info.get('writer') else '  ⚠ non risulta scrittore'
+            if not countries:
+                warn += '  ⚠ nazionalità non indicata'
+            src = (f"[{info.get('source', 'Wikidata')}] {info.get('label', '')} – "
+                   f"{info.get('desc', '')}{warn}")
+            good = is_good(info)
+            state = 'ok' if good and len(countries) == 1 else 'check'
+            return prop, src, info.get('qid'), ', '.join(countries[1:]), good, state
+        if info is not None and not needs_lookup(info):
+            return '', '— non trovato —', None, '', False, 'notfound'
+        return '', '', None, '', False, 'todo'
+
+    def fill_row(self, aid):
+        r = self.rows.get(aid)
+        if r is None:
+            return
+        prop, src, qid, others, check, state = self.proposal(aid)
+        self.table.item(r, self.COL_PROP).setText(prop)
+        it = self.table.item(r, self.COL_SOURCE)
+        it.setText(src)
+        it.setData(Qt.ItemDataRole.UserRole, qid)
+        it.setToolTip(f'https://www.wikidata.org/wiki/{qid}' if qid else '')
+        self.table.item(r, self.COL_OTHER).setText(others)
+        self.table.item(r, self.COL_CHECK).setCheckState(
+            Qt.CheckState.Checked if check and prop else Qt.CheckState.Unchecked)
+        self.table.item(r, self.COL_AUTHOR).setData(self.STATE_ROLE, state)
+
+    def on_item_changed(self, item):
+        if self._filling or item.column() != self.COL_PROP:
+            return
+        r = item.row()
+        aid = self.table.item(r, self.COL_AUTHOR).data(Qt.ItemDataRole.UserRole)
+        name = self.stats[aid]['name']
+        text = item.text().strip()
+        if text:
+            self.manual[name] = text
+        else:
+            self.manual.pop(name, None)
+        save_json(MANUAL_FILE, self.manual)
+        self._filling = True
+        self.fill_row(aid)
+        self._filling = False
+
+    def apply_filter(self):
+        f = self.row_filter.currentIndex()
+        q = norm_key(self.search.text())
+        shown = 0
+        for r in range(self.table.rowCount()):
+            a = self.table.item(r, self.COL_AUTHOR)
+            state = a.data(self.STATE_ROLE)
+            checked = self.table.item(r, self.COL_CHECK).checkState() == Qt.CheckState.Checked
+            ok = (f == 0 or (f == 1 and checked) or (f == 2 and state == 'check') or
+                  (f == 3 and state == 'notfound') or (f == 4 and state == 'todo'))
+            if q and not all(w in norm_key(a.text()) for w in q.split()):
+                ok = False
+            self.table.setRowHidden(r, not ok)
+            shown += ok
+        counts = {}
+        for r in range(self.table.rowCount()):
+            s = self.table.item(r, self.COL_AUTHOR).data(self.STATE_ROLE)
+            counts[s] = counts.get(s, 0) + 1
+        self.status.setText(
+            f'{shown} righe visibili su {self.table.rowCount()}  •  '
+            f"pronte: {counts.get('ok', 0) + counts.get('existing', 0)}  •  "
+            f"scelte a mano: {counts.get('manual', 0)}  •  "
+            f"da controllare: {counts.get('check', 0)}  •  "
+            f"non trovate: {counts.get('notfound', 0)}  •  "
+            f"da cercare: {counts.get('todo', 0)}")
+
+    def open_wikidata(self, r, c):
+        if c != self.COL_SOURCE:
+            return
+        qid = self.table.item(r, c).data(Qt.ItemDataRole.UserRole)
+        if qid:
+            QDesktopServices.openUrl(QUrl(f'https://www.wikidata.org/wiki/{qid}'))
+
+    # -- ricerca online
+    def start_lookup(self):
+        lib = self.win.lib
+        authors = []
+        for aid, r in self.rows.items():
+            if self.table.isRowHidden(r):
+                continue
+            state = self.table.item(r, self.COL_AUTHOR).data(self.STATE_ROLE)
+            name = self.stats[aid]['name']
+            if state in ('manual', 'existing') or not needs_lookup(self.cache.get(name)):
+                continue
+            titles = [lib.cache.field_for('title', b)
+                      for b in sorted(self.stats[aid]['books'])][:3]
+            authors.append((aid, name, titles))
+        if not authors:
+            self.status.setText('Nessun autore visibile da cercare online.')
+            return
+        self.worker = LookupWorker(authors, self.cache)
+        self.worker.progress.connect(self.on_progress)
+        self.worker.result.connect(self.show_result)
+        self.worker.failed.connect(lambda m: self.status.setText(f'Errore di rete: {m}'))
+        self.worker.waiting.connect(self.status.setText)
+        self.worker.finished.connect(self.on_finished)
+        self.search_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.status.setText(f'Ricerca in corso: {len(authors)} autori da cercare online…')
+        self.worker.start()
+
+    def show_result(self, aid, info):
+        self._filling = True
+        self.fill_row(aid)
+        self._filling = False
+
+    def stop_lookup(self):
+        if self.worker:
+            self.worker.stop()
+
+    def on_progress(self, n, total):
+        self.progress.setMaximum(total)
+        self.progress.setValue(n)
+        self.status.setText(f'Ricerca in corso: {n} di {total}…')
+
+    def on_finished(self):
+        self.search_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.worker = None
+        self.apply_filter()
+
+    def set_all_checked(self, on):
+        st = Qt.CheckState.Checked if on else Qt.CheckState.Unchecked
+        for r in range(self.table.rowCount()):
+            if self.table.isRowHidden(r):
+                continue
+            if self.table.item(r, self.COL_PROP).text().strip() or not on:
+                self.table.item(r, self.COL_CHECK).setCheckState(st)
+
+    # -- applicazione
+    def apply(self):
+        lib = self.win.lib
+        uniform = self.mode.currentIndex() == 2
+        original, chosen = {}, {}   # libro -> tag originali / nazioni scelte
+        authors, unknown = 0, set()
+        for aid, r in self.rows.items():
+            if self.table.item(r, self.COL_CHECK).checkState() != Qt.CheckState.Checked:
+                continue
+            tag = self.table.item(r, self.COL_PROP).text().strip()
+            if not tag:
+                continue
+            authors += 1
+            if tag not in COUNTRIES:
+                unknown.add(tag)
+            for b in self.stats[aid]['books']:
+                orig = original.setdefault(b, lib.tags_of(b))
+                if not uniform and any(t in COUNTRIES for t in orig):
+                    continue   # il libro ha già una nazione: non lo tocco
+                chosen.setdefault(b, [])
+                if tag not in chosen[b]:
+                    chosen[b].append(tag)
+        changes = {}
+        removed = 0
+        for b, tags in chosen.items():
+            orig = original[b]
+            if uniform:
+                keep = [t for t in orig if t not in COUNTRIES and t not in tags]
+                removed += sum(1 for t in orig if t in COUNTRIES and t not in tags)
+            else:
+                keep = [t for t in orig if t not in tags]
+            new = tuple(keep + [t for t in orig if t in tags] +
+                        [t for t in tags if t not in orig])
+            if set(new) != set(orig):
+                changes[b] = new
+        if not changes:
+            QMessageBox.information(self, 'Applica', 'Nessun libro da modificare: controlla '
+                                    'di aver spuntato righe con una nazione.')
+            return
+        msg = f'Autori: {authors}\nLibri che verranno modificati: {len(changes)}'
+        if uniform:
+            msg += f'\nTag di nazione diversi che verranno tolti: {removed}'
+        if unknown:
+            msg += ('\n\nAttenzione, questi nomi non sono nell\'elenco delle nazioni: '
+                    + ', '.join(sorted(unknown)))
+        title = 'Uniformare la nazione?' if uniform else 'Aggiungere il tag di nazione?'
+        if self.win.confirm(f'{title}\n\n{msg}'):
+            verb = 'uniformata' if uniform else 'aggiunta'
+            self.win.write(lambda lib: lib.set_tags(changes),
+                           f'Nazionalità {verb} per {authors} autori')
+
+    def set_writable(self, ok):
+        self.apply_btn.setEnabled(ok)
+
+    def shutdown(self):
+        if self.worker:
+            self.worker.stop()
+            self.worker.wait(5000)
+        save_json(WIKIDATA_CACHE, self.cache)
+        save_json(MANUAL_FILE, self.manual)
+
+
+class AuthorCleanupTab(QWidget):
+    COL_CHECK, COL_NAME, COL_BOOKS, COL_REASON, COL_TARGET, COL_EFFECT = range(6)
+    FILTERS = ['Tutte le proposte', 'Sicure', 'Da controllare']
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.ignored = set(load_json(IGNORED_AUTHORS_FILE, []))
+        self.props = []
+        self._filling = False
+        lay = QVBoxLayout(self)
+        intro = QLabel(
+            'Correzioni proposte per i nomi degli autori: doppioni (anche senza accenti o con '
+            'nome e cognome invertiti), «Cognome, Nome», iniziali, punteggiatura, maiuscole.\n'
+            'Le proposte sicure sono già spuntate. Puoi modificare il nome corretto con un '
+            'doppio clic. Se il nome corretto esiste già, i due autori vengono uniti.')
+        intro.setWordWrap(True)
+        intro.setObjectName('intro')
+        lay.addWidget(intro)
+        opts = QHBoxLayout()
+        opts.addWidget(QLabel('Mostra:'))
+        self.filter = QComboBox()
+        self.filter.addItems(self.FILTERS)
+        self.filter.currentIndexChanged.connect(self.apply_filter)
+        opts.addWidget(self.filter)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Cerca autore…')
+        self.search.textChanged.connect(self.apply_filter)
+        opts.addWidget(self.search, 1)
+        lay.addLayout(opts)
+
+        self.table = QTableWidget()
+        self.table.setColumnCount(6)
+        self.table.setHorizontalHeaderLabels(
+            ['Applica', 'Nome attuale', 'Libri', 'Problema', 'Nome corretto', 'Effetto'])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked |
+                                   QAbstractItemView.EditTrigger.EditKeyPressed)
+        h = self.table.horizontalHeader()
+        h.setSectionResizeMode(self.COL_EFFECT, QHeaderView.ResizeMode.Stretch)
+        for col, wdt in ((self.COL_CHECK, 60), (self.COL_NAME, 220), (self.COL_BOOKS, 50),
+                         (self.COL_REASON, 300), (self.COL_TARGET, 200)):
+            self.table.setColumnWidth(col, wdt)
+        self.table.itemChanged.connect(self.on_item_changed)
+        lay.addWidget(self.table, 1)
+
+        row = QHBoxLayout()
+        b = QPushButton('Spunta visibili')
+        b.clicked.connect(lambda: self.set_all_checked(True))
+        row.addWidget(b)
+        b = QPushButton('Togli spunte')
+        b.clicked.connect(lambda: self.set_all_checked(False))
+        row.addWidget(b)
+        b = QPushButton('Ignora selezionati')
+        b.setToolTip('Non proporre più queste correzioni')
+        b.clicked.connect(self.ignore_selected)
+        row.addWidget(b)
+        b = QPushButton('Ripristina ignorati')
+        b.clicked.connect(self.reset_ignored)
+        row.addWidget(b)
+        row.addStretch()
+        self.apply_btn = QPushButton('Applica correzioni')
+        self.apply_btn.setObjectName('primary')
+        self.apply_btn.clicked.connect(self.apply)
+        row.addWidget(self.apply_btn)
+        lay.addLayout(row)
+        self.status = QLabel()
+        self.status.setObjectName('status')
+        lay.addWidget(self.status)
+
+    def reload(self):
+        self._filling = True
+        self.table.setRowCount(0)
+        self.props = []
+        if self.win.lib:
+            authors = {i: v for i, v in self.win.lib.items('authors').items() if v[1] > 0}
+            self.props = [p for p in author_cleanup_proposals(authors)
+                          if p['name'] not in self.ignored]
+        self.table.setRowCount(len(self.props))
+        for r, p in enumerate(self.props):
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            chk.setCheckState(Qt.CheckState.Checked if p['sure'] else Qt.CheckState.Unchecked)
+            self.table.setItem(r, self.COL_CHECK, chk)
+            self.table.setItem(r, self.COL_NAME, text_item(p['name'], data=p['id']))
+            self.table.setItem(r, self.COL_BOOKS, num_item(p['books']))
+            reasons = ', '.join(p['reasons'])
+            if not p['sure']:
+                reasons = '⚠ ' + reasons
+            self.table.setItem(r, self.COL_REASON, text_item(reasons))
+            self.table.setItem(r, self.COL_TARGET, text_item(p['target'], editable=True))
+            self.table.setItem(r, self.COL_EFFECT, text_item(''))
+            self.update_effect(r)
+        self._filling = False
+        self.apply_filter()
+
+    def existing_names(self):
+        return {n.lower(): n for n, _ in self.win.lib.items('authors').values()} \
+            if self.win.lib else {}
+
+    def update_effect(self, r, names=None):
+        names = names if names is not None else self.existing_names()
+        cur = self.table.item(r, self.COL_NAME).text()
+        tgt = self.table.item(r, self.COL_TARGET).text().strip()
+        other = names.get(tgt.lower())
+        if not tgt or tgt == cur:
+            txt = 'nessuna modifica'
+        elif other and other != cur:
+            txt = f'unisce con «{other}»'
+        else:
+            txt = 'rinomina'
+        self.table.item(r, self.COL_EFFECT).setText(txt)
+
+    def on_item_changed(self, item):
+        if self._filling or item.column() != self.COL_TARGET:
+            return
+        self._filling = True
+        self.update_effect(item.row())
+        if item.text().strip():
+            self.table.item(item.row(), self.COL_CHECK).setCheckState(Qt.CheckState.Checked)
+        self._filling = False
+
+    def apply_filter(self):
+        f = self.filter.currentIndex()
+        q = norm_key(self.search.text())
+        shown = 0
+        for r, p in enumerate(self.props):
+            ok = f == 0 or (f == 1 and p['sure']) or (f == 2 and not p['sure'])
+            if q and not all(w in norm_key(p['name'] + ' ' + p['target']) for w in q.split()):
+                ok = False
+            self.table.setRowHidden(r, not ok)
+            shown += ok
+        sure = sum(1 for p in self.props if p['sure'])
+        self.status.setText(f'{len(self.props)} proposte  •  sicure: {sure}  •  da controllare: '
+                            f'{len(self.props) - sure}  •  visibili: {shown}  •  '
+                            f'ignorate: {len(self.ignored)}')
+
+    def set_all_checked(self, on):
+        st = Qt.CheckState.Checked if on else Qt.CheckState.Unchecked
+        for r in range(self.table.rowCount()):
+            if not self.table.isRowHidden(r):
+                self.table.item(r, self.COL_CHECK).setCheckState(st)
+
+    def ignore_selected(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(self, 'Ignora', 'Seleziona una o più righe.')
+            return
+        for r in rows:
+            self.ignored.add(self.table.item(r, self.COL_NAME).text())
+        save_json(IGNORED_AUTHORS_FILE, sorted(self.ignored))
+        self.reload()
+
+    def reset_ignored(self):
+        if self.ignored and self.win.confirm(
+                f'Tornare a proporre le {len(self.ignored)} correzioni ignorate?'):
+            self.ignored = set()
+            save_json(IGNORED_AUTHORS_FILE, [])
+            self.reload()
+
+    def apply(self):
+        mapping, merges = {}, 0
+        names = self.existing_names()
+        for r in range(self.table.rowCount()):
+            if self.table.item(r, self.COL_CHECK).checkState() != Qt.CheckState.Checked:
+                continue
+            aid = self.table.item(r, self.COL_NAME).data(Qt.ItemDataRole.UserRole)
+            cur = self.table.item(r, self.COL_NAME).text()
+            tgt = self.table.item(r, self.COL_TARGET).text().strip()
+            if not tgt or tgt == cur:
+                continue
+            mapping[aid] = tgt
+            other = names.get(tgt.lower())
+            if other and other != cur:
+                merges += 1
+        if not mapping:
+            QMessageBox.information(self, 'Applica', 'Nessuna correzione spuntata.')
+            return
+        books = sum(len(self.win.lib.books_for('authors', a)) for a in mapping)
+        if self.win.confirm(f'Applicare {len(mapping)} correzioni ai nomi degli autori?\n\n'
+                            f'Rinomine: {len(mapping) - merges}\nUnioni con autori esistenti: '
+                            f'{merges}\nLibri interessati: {books}\n\n'
+                            'Si può annullare con «Annulla ultima modifica».'):
+            self.win.write(lambda lib: lib.rename('authors', mapping),
+                           f'Pulizia autori: {len(mapping)} nomi corretti')
+
+    def set_writable(self, ok):
+        self.apply_btn.setEnabled(ok)
+
+
+# ---------------------------------------------------------------- tema grafico
+
+ACCENT = '#0f7c80'
+ACCENT_DARK = '#0b5f66'
+STYLE = """
+* { font-family: "Noto Sans", "Ubuntu", "DejaVu Sans", sans-serif; font-size: 10pt; }
+QMainWindow, QDialog { background: #f3f6f7; }
+QWidget#body { background: #f3f6f7; }
+
+/* intestazione */
+QFrame#header {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0b5f66, stop:1 #148f8c);
+    border: none;
+}
+QLabel#title { color: white; font-size: 15pt; font-weight: 600; }
+QLabel#subtitle { color: rgba(255,255,255,0.78); font-size: 9pt; }
+QFrame#header QPushButton {
+    background: rgba(255,255,255,0.12); color: white;
+    border: 1px solid rgba(255,255,255,0.28); border-radius: 6px; padding: 6px 14px;
+}
+QFrame#header QPushButton:hover { background: rgba(255,255,255,0.22); }
+QFrame#header QPushButton:pressed { background: rgba(0,0,0,0.15); }
+QFrame#header QPushButton:disabled { color: rgba(255,255,255,0.40);
+    border-color: rgba(255,255,255,0.14); background: transparent; }
+
+/* avviso Calibre aperto */
+QLabel#banner {
+    background: #fff4e5; color: #8a4b00; border: 1px solid #f5c77e;
+    border-radius: 8px; padding: 9px 12px; font-weight: 600;
+}
+
+/* schede */
+QTabWidget::pane { border: none; background: #f3f6f7; top: -1px; }
+QTabBar { background: transparent; }
+QTabBar::tab {
+    background: transparent; color: #5b6b70; padding: 10px 18px; margin-right: 4px;
+    border: none; border-bottom: 3px solid transparent; font-weight: 600;
+}
+QTabBar::tab:hover { color: #1f2d31; }
+QTabBar::tab:selected { color: #0b5f66; border-bottom: 3px solid #0f7c80; }
+
+/* testi */
+QLabel { color: #24343a; }
+QLabel#intro {
+    background: #ffffff; border: 1px solid #dfe7e9; border-left: 4px solid #0f7c80;
+    border-radius: 8px; padding: 10px 12px; color: #3d4f55;
+}
+QLabel#status { color: #66787d; font-size: 9pt; padding: 2px 2px; }
+QLabel#section { color: #66787d; font-size: 9pt; font-weight: 600; }
+
+/* campi */
+QLineEdit, QComboBox {
+    background: #ffffff; border: 1px solid #cfdadd; border-radius: 6px;
+    padding: 6px 10px; selection-background-color: #0f7c80; min-height: 18px;
+}
+QLineEdit:focus, QComboBox:focus { border: 1px solid #0f7c80; }
+QComboBox::drop-down { border: none; width: 24px; }
+QComboBox QAbstractItemView {
+    background: white; border: 1px solid #cfdadd; selection-background-color: #e0f2f1;
+    selection-color: #0b5f66; outline: none;
+}
+QCheckBox { spacing: 8px; color: #24343a; }
+
+/* pulsanti */
+QPushButton {
+    background: #ffffff; color: #24343a; border: 1px solid #cfdadd; border-radius: 6px;
+    padding: 7px 14px; font-weight: 500;
+}
+QPushButton:hover { background: #eef5f6; border-color: #9fbfc2; }
+QPushButton:pressed { background: #dfecee; }
+QPushButton:disabled { color: #a6b3b6; background: #f6f8f8; border-color: #e3e9ea; }
+QPushButton#primary {
+    background: #0f7c80; color: white; border: 1px solid #0b5f66; font-weight: 600;
+    padding: 7px 18px;
+}
+QPushButton#primary:hover { background: #0b6c70; }
+QPushButton#primary:pressed { background: #08575b; }
+QPushButton#primary:disabled { background: #9cc5c6; border-color: #9cc5c6; color: #eef6f6; }
+QPushButton#danger { color: #b3261e; border-color: #ecc3c0; }
+QPushButton#danger:hover { background: #fdeceb; border-color: #e09a95; }
+QPushButton#danger:disabled { color: #d9b1ae; border-color: #efe1e0; }
+
+/* tabelle ed elenchi */
+QTableWidget, QListWidget, QTreeWidget {
+    background: #ffffff; alternate-background-color: #f7fafa; border: 1px solid #dfe7e9;
+    border-radius: 8px; gridline-color: transparent; outline: none;
+    selection-background-color: #d6efed; selection-color: #0b3f44;
+}
+QTableWidget::item, QTreeWidget::item { padding: 2px 6px; border: none; }
+QListWidget::item { padding: 5px 8px; border-bottom: 1px solid #eef2f3; }
+QListWidget::item:selected { background: #d6efed; color: #0b3f44; }
+QHeaderView::section {
+    background: #f7fafa; color: #5b6b70; border: none; border-bottom: 1px solid #dfe7e9;
+    padding: 8px 6px; font-weight: 600; font-size: 9pt;
+}
+QTableCornerButton::section { background: #f7fafa; border: none; }
+
+QSplitter::handle { background: transparent; width: 10px; }
+
+QProgressBar {
+    background: #e3ebec; border: none; border-radius: 4px; height: 8px; max-height: 8px;
+    text-align: center; color: transparent;
+}
+QProgressBar::chunk { background: #0f7c80; border-radius: 4px; }
+
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QScrollBar::handle:vertical { background: #c7d3d5; border-radius: 4px; min-height: 30px; }
+QScrollBar::handle:vertical:hover { background: #9fb3b6; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+QScrollBar::handle:horizontal { background: #c7d3d5; border-radius: 4px; min-width: 30px; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+
+QStatusBar { background: #ffffff; color: #3d4f55; border-top: 1px solid #dfe7e9; }
+QToolTip { background: #24343a; color: white; border: none; padding: 6px 8px; }
+QMessageBox QLabel { min-width: 320px; }
+"""
+
+
+def polish_tables(root):
+    """Righe alternate, niente griglia, altezza righe comoda."""
+    for t in root.findChildren(QTableWidget):
+        t.setAlternatingRowColors(True)
+        t.setShowGrid(False)
+        t.verticalHeader().setDefaultSectionSize(32)
+        t.horizontalHeader().setHighlightSections(False)
+        t.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft |
+                                                 Qt.AlignmentFlag.AlignVCenter)
+        t.setWordWrap(False)
+    for w in root.findChildren(QListWidget):
+        w.setAlternatingRowColors(False)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, library_path):
+        super().__init__()
+        self.lib = None
+        self.setWindowTitle(APP_NAME)
+        self.resize(1280, 800)
+        central = QWidget()
+        central.setObjectName('body')
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        header = QFrame()
+        header.setObjectName('header')
+        top = QHBoxLayout(header)
+        top.setContentsMargins(20, 14, 20, 14)
+        top.setSpacing(10)
+        logo = QLabel()
+        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'icona.svg')
+        logo.setPixmap(QIcon(icon_path).pixmap(44, 44))
+        top.addWidget(logo)
+        titles = QVBoxLayout()
+        titles.setSpacing(0)
+        t = QLabel('Gestore Tag e Autori')
+        t.setObjectName('title')
+        titles.addWidget(t)
+        self.lib_label = QLabel()
+        self.lib_label.setObjectName('subtitle')
+        titles.addWidget(self.lib_label)
+        top.addLayout(titles, 1)
+        b = QPushButton('Cambia libreria…')
+        b.clicked.connect(self.choose_library)
+        top.addWidget(b)
+        self.undo_btn = QPushButton('↶ Annulla ultima modifica')
+        self.undo_btn.clicked.connect(self.undo)
+        top.addWidget(self.undo_btn)
+        b = QPushButton('Registro…')
+        b.clicked.connect(self.show_log)
+        top.addWidget(b)
+        b = QPushButton('⟳  Ricarica')
+        b.clicked.connect(self.reload)
+        top.addWidget(b)
+        outer.addWidget(header)
+        body = QWidget()
+        body.setObjectName('body')
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(18, 12, 18, 10)
+        lay.setSpacing(10)
+        outer.addWidget(body, 1)
+        self.undo_stack = []
+        self.banner = QLabel()
+        self.banner.setObjectName('banner')
+        self.banner.setWordWrap(True)
+        lay.addWidget(self.banner)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tags_tab = ItemsTab(self, 'tags')
+        self.authors_tab = ItemsTab(self, 'authors')
+        self.nat_tab = NationalityTab(self)
+        self.clean_tab = AuthorCleanupTab(self)
+        self.tabs.addTab(self.tags_tab, 'Tag')
+        self.tabs.addTab(self.authors_tab, 'Autori')
+        self.tabs.addTab(self.clean_tab, 'Pulizia autori')
+        self.tabs.addTab(self.nat_tab, 'Nazionalità autori')
+        lay.addWidget(self.tabs)
+        self.setCentralWidget(central)
+        polish_tables(self)
+        self._gui_open = None
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.check_calibre)
+        self.timer.start(3000)
+        self.open_library(library_path)
+
+    def open_library(self, path):
+        if self.lib:
+            self.lib.close()
+            self.lib = None
+        if not path or not os.path.exists(os.path.join(path, 'metadata.db')):
+            self.lib_label.setText('Nessuna libreria aperta: scegli la cartella di Calibre.')
+            self.reload()
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.lib = Library(path)
+        except Exception as e:
+            QMessageBox.critical(self, 'Errore', f'Impossibile aprire la libreria:\n{e}')
+        finally:
+            QApplication.restoreOverrideCursor()
+        cfg = load_json(CONFIG_FILE, {})
+        cfg['library'] = path
+        save_json(CONFIG_FILE, cfg)
+        saved = load_json(UNDO_FILE, {})
+        same = saved.get('library') and os.path.realpath(saved['library']) == os.path.realpath(path)
+        self.undo_stack = saved.get('records', []) if same else []
+        self.lib_label.setText(f'Libreria: {path}')
+        self.reload()
+
+    def choose_library(self):
+        path = QFileDialog.getExistingDirectory(self, 'Cartella della libreria Calibre')
+        if path:
+            self.open_library(path)
+
+    def reload(self):
+        self.tags_tab.reload()
+        self.authors_tab.reload()
+        self.clean_tab.reload()
+        self.nat_tab.reload()
+        self._gui_open = None
+        self.check_calibre()
+
+    def calibre_blocks(self):
+        """Calibre aperto sulla stessa libreria che stiamo modificando?"""
+        if not self.lib or not calibre_gui_running():
+            return False
+        cal = calibre_library_from_prefs()
+        return not cal or os.path.realpath(cal) == os.path.realpath(self.lib.path)
+
+    def check_calibre(self):
+        running = self.calibre_blocks()
+        if running == self._gui_open:
+            return
+        self._gui_open = running
+        if running:
+            self.banner.setText('⚠  Calibre è aperto: modifiche bloccate (sola consultazione). '
+                                'Chiudi Calibre e premi «Ricarica» per modificare.')
+            self.banner.show()
+        else:
+            self.banner.hide()
+        ok = not running and self.lib is not None
+        for t in (self.tags_tab, self.authors_tab, self.clean_tab, self.nat_tab):
+            t.set_writable(ok)
+        self.update_undo_button()
+
+    def update_undo_button(self):
+        ok = bool(self.undo_stack) and self.lib is not None and not self._gui_open
+        self.undo_btn.setEnabled(ok)
+        self.undo_btn.setToolTip(f"Annulla: {self.undo_stack[-1]['desc']}"
+                                 if self.undo_stack else 'Nessuna modifica da annullare')
+
+    def read_only(self):
+        if self.calibre_blocks():
+            QMessageBox.warning(self, 'Calibre aperto',
+                                'Chiudi Calibre prima di modificare la libreria.')
+            self.check_calibre()
+            return True
+        return self.lib is None
+
+    def confirm(self, text):
+        return QMessageBox.question(self, 'Conferma', text) == QMessageBox.StandardButton.Yes
+
+    # -- scrittura, annullamento e registro
+
+    def log(self, text):
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
+            f.write(f"{datetime.now():%Y-%m-%d %H:%M}  {text}\n")
+
+    def save_undo(self):
+        save_json(UNDO_FILE, {'library': self.lib.path if self.lib else '',
+                              'records': self.undo_stack[-MAX_UNDO:]})
+
+    def write(self, action, desc='Modifica'):
+        if self.read_only():
+            return
+        try:
+            dest = self.lib.backup()
+        except Exception as e:
+            QMessageBox.critical(self, 'Backup non riuscito',
+                                 f'Modifica annullata: impossibile fare il backup.\n{e}')
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            before = self.lib.snapshot()
+            action(self.lib)
+            after = self.lib.snapshot()
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, 'Errore', f'Modifica non riuscita:\n{e}\n\n'
+                                 f'Backup del database: {dest}')
+            return
+        QApplication.restoreOverrideCursor()
+        books = {}
+        for field in ('tags', 'authors'):
+            for bid, old in before[field].items():
+                new = after[field].get(bid)
+                if new is not None and new != old:
+                    books.setdefault(str(bid), {})[field] = [list(old), list(new)]
+        sorts = {n: [old, after['sorts'][n]] for n, old in before['sorts'].items()
+                 if n in after['sorts'] and after['sorts'][n] != old}
+        if books or sorts:
+            self.undo_stack.append({'desc': desc, 'time': f'{datetime.now():%d/%m %H:%M}',
+                                    'books': books, 'sorts': sorts})
+            self.undo_stack = self.undo_stack[-MAX_UNDO:]
+            self.save_undo()
+            self.log(f'{desc}  ({len(books)} libri)')
+        self.statusBar().showMessage(f'Salvato: {desc} — {len(books)} libri modificati', 8000)
+        self.reload()
+
+    def undo(self):
+        if not self.undo_stack or self.read_only():
+            return
+        rec = self.undo_stack[-1]
+        n = len(rec['books'])
+        if not self.confirm(f"Annullare l'ultima modifica?\n\n«{rec['desc']}»  ({rec['time']})\n"
+                            f'Libri che tornano come prima: {n}'):
+            return
+        try:
+            self.lib.backup()
+        except Exception as e:
+            QMessageBox.critical(self, 'Backup non riuscito', f'Annullamento fermato.\n{e}')
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        skipped = 0
+        try:
+            cache = self.lib.cache
+            existing = set(cache.all_book_ids())
+            for field in ('authors', 'tags'):
+                changes = {}
+                for sbid, fields in rec['books'].items():
+                    bid = int(sbid)
+                    if field not in fields:
+                        continue
+                    old, new = fields[field]
+                    if bid not in existing:
+                        skipped += 1
+                        continue
+                    cur = list(cache.field_for(field, bid) or ())
+                    if cur == new:
+                        changes[bid] = tuple(old)
+                    elif cur != old:
+                        skipped += 1   # cambiato da altri dopo la modifica: non tocco
+                if changes:
+                    cache.set_field(field, changes)
+            fix = {}
+            for name, (old, new) in rec.get('sorts', {}).items():
+                aid = cache.get_item_id('authors', name)
+                if aid is not None and cache.author_data((aid,)).get(aid, {}).get('sort') == new:
+                    fix[aid] = old
+            if fix:
+                cache.set_sort_for_authors(fix)
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, 'Errore', f'Annullamento non riuscito:\n{e}')
+            self.reload()
+            return
+        QApplication.restoreOverrideCursor()
+        self.undo_stack.pop()
+        self.save_undo()
+        self.log(f"ANNULLATO: {rec['desc']}")
+        msg = f"Annullato: {rec['desc']}"
+        if skipped:
+            msg += f' ({skipped} libri lasciati così perché modificati nel frattempo)'
+            QMessageBox.information(self, 'Annulla', msg)
+        self.statusBar().showMessage(msg, 8000)
+        self.reload()
+
+    def show_log(self):
+        d = QDialog(self)
+        d.setWindowTitle('Registro delle modifiche')
+        d.resize(700, 480)
+        lay = QVBoxLayout(d)
+        lst = QListWidget()
+        try:
+            with open(LOG_FILE, encoding='utf-8') as f:
+                lines = f.read().splitlines()
+        except OSError:
+            lines = []
+        lst.addItems(list(reversed(lines[-500:])) or ['Nessuna modifica registrata.'])
+        lay.addWidget(lst)
+        lay.addWidget(QLabel(f'Modifiche che si possono ancora annullare: {len(self.undo_stack)}'
+                             f'  •  Backup del database in: {BACKUP_DIR}'))
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(d.reject)
+        lay.addWidget(bb)
+        d.exec()
+
+    def closeEvent(self, ev):
+        self.nat_tab.shutdown()
+        if self.lib:
+            self.lib.close()
+        super().closeEvent(ev)
+
+
+def main(argv):
+    path = None
+    if '--library' in argv:
+        path = argv[argv.index('--library') + 1]
+    path = path or load_json(CONFIG_FILE, {}).get('library') or calibre_library_from_prefs()
+    # Il primo argomento dà il nome WM_CLASS alla finestra: così la barra
+    # delle applicazioni la associa al lanciatore gestore-calibre.desktop.
+    app = QApplication.instance() or QApplication(['gestore-calibre'])
+    app.setApplicationName(APP_NAME)
+    app.setDesktopFileName('gestore-calibre')
+    app.setStyle('Fusion')
+    app.setStyleSheet(STYLE)
+    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'icona.svg')
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
+    w = MainWindow(path)
+    w.show()
+    return app.exec()
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

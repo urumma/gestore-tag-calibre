@@ -1,0 +1,46 @@
+# Gestore Tag e Autori per Calibre
+
+App desktop (Qt) per mettere ordine nei tag e negli autori di una libreria
+[Calibre](https://calibre-ebook.com/), senza passare dal browser.
+
+## Funzioni
+
+- **Tag**: ricerca, numero di libri per tag, rinomina, unione, eliminazione
+  (anche dei tag inutilizzati), ricerca di nomi simili.
+- **Autori**: rinomina, unione, ordinamento («Cognome, Nome»), nomi simili.
+- **Pulizia autori**: correzioni proposte per doppioni (accenti, nome e
+  cognome invertiti), «Cognome, Nome», iniziali, punteggiatura, maiuscole.
+- **Nazionalità autori**: aggiunge ai libri il tag con la nazione dell'autore,
+  ricavata dai tag già presenti oppure cercata su Wikidata e Wikipedia.
+  Le scelte fatte a mano vengono ricordate.
+- **Annulla**: ogni modifica si può annullare (fino alle ultime 30) e viene
+  annotata nel registro.
+
+## Sicurezza dei dati
+
+- Prima di ogni modifica viene salvata una copia di `metadata.db` in
+  `~/.local/share/gestore-calibre/backup` (ultime 30).
+- Se Calibre è aperto sulla stessa libreria, le modifiche sono bloccate.
+- Tutte le modifiche passano dalle funzioni interne di Calibre, che tengono
+  coerenti database e cartelle dei libri.
+
+## Avvio
+
+Serve Calibre installato (fornisce Python e Qt):
+
+```bash
+calibre-debug -e gestore_calibre.py
+```
+
+Per usare una libreria diversa da quella aperta in Calibre:
+
+```bash
+calibre-debug -e gestore_calibre.py -- --library /percorso/libreria
+```
+
+## Ricerca della nazionalità
+
+La ricerca usa le API pubbliche di Wikidata e Wikipedia, rispettandone i
+limiti di velocità. Facoltativamente si può indicare un contatto in
+`~/.config/gestore-calibre/config.json` (chiave `"contatto"`), come chiede la
+policy di Wikimedia per gli strumenti automatici.
