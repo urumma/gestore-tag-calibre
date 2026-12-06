@@ -2338,6 +2338,21 @@ class MainWindow(QMainWindow):
         bl.addWidget(b)
         lay.addWidget(self.banner_box)
         self.banner_box.hide()
+        # Avviso: la libreria aperta non è quella che usa Calibre
+        self.other_box = QFrame()
+        self.other_box.setObjectName('bannerBox')
+        ol = QHBoxLayout(self.other_box)
+        ol.setContentsMargins(12, 6, 8, 6)
+        self.other_label = QLabel()
+        self.other_label.setObjectName('banner')
+        self.other_label.setWordWrap(True)
+        ol.addWidget(self.other_label, 1)
+        b = QPushButton('Usa la libreria di Calibre')
+        b.setObjectName('primary')
+        b.clicked.connect(self.use_calibre_library)
+        ol.addWidget(b)
+        lay.addWidget(self.other_box)
+        self.other_box.hide()
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tags_tab = ItemsTab(self, 'tags')
@@ -2359,7 +2374,15 @@ class MainWindow(QMainWindow):
         self.timer.start(3000)
         self.open_library(library_path)
 
-    def open_library(self, path):
+    def use_calibre_library(self):
+        cfg = load_json(CONFIG_FILE, {})
+        cfg.pop('library', None)          # da ora segue sempre la libreria di Calibre
+        save_json(CONFIG_FILE, cfg)
+        self.open_library(calibre_library_from_prefs())
+
+    def open_library(self, path, remember=False):
+        """Apre la libreria. Il percorso viene ricordato solo se scelto con
+        «Cambia libreria…» (remember=True)."""
         if self.lib:
             self.lib.close()
             self.lib = None
@@ -2374,9 +2397,15 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, 'Errore', f'Impossibile aprire la libreria:\n{e}')
         finally:
             QApplication.restoreOverrideCursor()
-        cfg = load_json(CONFIG_FILE, {})
-        cfg['library'] = path
-        save_json(CONFIG_FILE, cfg)
+        if remember:
+            cfg = load_json(CONFIG_FILE, {})
+            cfg['library'] = path
+            save_json(CONFIG_FILE, cfg)
+        cal = calibre_library_from_prefs()
+        differs = bool(cal) and os.path.realpath(cal) != os.path.realpath(path)
+        self.other_label.setText(
+            f'⚠  Stai lavorando su una libreria diversa da quella aperta in Calibre:\n{path}')
+        self.other_box.setVisible(differs)
         saved = load_json(UNDO_FILE, {})
         same = saved.get('library') and os.path.realpath(saved['library']) == os.path.realpath(path)
         self.undo_stack = saved.get('records', []) if same else []
@@ -2386,7 +2415,12 @@ class MainWindow(QMainWindow):
     def choose_library(self):
         path = QFileDialog.getExistingDirectory(self, 'Cartella della libreria Calibre')
         if path:
-            self.open_library(path)
+            same = os.path.realpath(path) == os.path.realpath(calibre_library_from_prefs() or '')
+            if same:
+                cfg = load_json(CONFIG_FILE, {})
+                cfg.pop('library', None)
+                save_json(CONFIG_FILE, cfg)
+            self.open_library(path, remember=not same)
 
     def reload(self):
         self.tags_tab.reload()
