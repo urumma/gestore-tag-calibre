@@ -2,9 +2,11 @@
 # Crea il pacchetto di installazione .deb (Linux Mint, Ubuntu, Debian).
 # Uso: packaging/build-deb.sh            -> dist/gestore-calibre_<versione>_all.deb
 set -eu
-VERSION=1.2.4
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(dirname "$HERE")
+# la versione è scritta una volta sola, nel programma (APP_VERSION)
+VERSION=$(sed -n "s/^APP_VERSION = '\([0-9.]*\)'.*/\1/p" "$SRC/gestore_calibre.py")
+[ -n "$VERSION" ] || { echo "APP_VERSION non trovata" >&2; exit 1; }
 OUT="$SRC/dist"
 BUILD=$(mktemp -d)
 trap 'rm -rf "$BUILD"' EXIT

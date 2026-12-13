@@ -74,6 +74,8 @@ Per usare una libreria diversa da quella aperta in Calibre:
 ```bash
 calibre-debug -e gestore_calibre.py -- --library /percorso/libreria
 ```
+- **Informazioni**: «Strumenti ▸ Informazioni…» mostra la versione, la versione
+  di Calibre, dove sono salvati impostazioni e backup e il link alle nuove versioni.
 
 ## Ricerca della nazionalità
 

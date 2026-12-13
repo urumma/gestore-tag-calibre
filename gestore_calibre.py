@@ -43,6 +43,8 @@ from qt.core import (
 )
 
 APP_NAME = 'Gestore Tag e Autori Calibre'
+APP_VERSION = '1.2.5'          # la legge anche packaging/build-deb.sh
+APP_URL = 'https://github.com/urumma/gestore-tag-calibre'
 CONFIG_DIR = os.path.expanduser('~/.config/gestore-calibre')
 DATA_DIR = os.path.expanduser('~/.local/share/gestore-calibre')
 BACKUP_DIR = os.path.join(DATA_DIR, 'backup')
@@ -3090,6 +3092,9 @@ class MainWindow(QMainWindow):
         tools.addSeparator()
         self.backup_btn = tools.addAction('Backup libreria adesso…')
         self.backup_btn.triggered.connect(self.backup_library_now)
+        tools.addSeparator()
+        a = tools.addAction('Informazioni…')
+        a.triggered.connect(self.show_about)
         b = QPushButton('Strumenti ▾')
         b.setMenu(tools)
         top.addWidget(b)
@@ -3729,6 +3734,51 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(msg, 8000)
         self.reload()
 
+    def show_about(self):
+        from html import escape
+        try:
+            from calibre.constants import __version__ as calibre_version
+        except ImportError:
+            calibre_version = '?'
+        where = os.path.dirname(os.path.abspath(__file__))
+        how = ('installata dal pacchetto' if where.startswith('/usr/')
+               else 'avviata dalla cartella del progetto')
+        lib = self.lib.path if self.lib else 'nessuna'
+        home = os.path.expanduser('~')
+        rows = [(k, v.replace(home, '~', 1) if v.startswith(home) else v) for k, v in (
+            ('Libreria aperta', lib), ('Impostazioni', CONFIG_DIR),
+            ('Backup e registro', DATA_DIR), ('Copia della libreria', LIBRARY_BACKUP_DIR))]
+        table = ''.join(f'<tr><td style="padding-right:10px"><b>{escape(k)}</b></td>'
+                        f'<td>{escape(v)}</td></tr>' for k, v in rows)
+        d = QDialog(self)
+        d.setWindowTitle('Informazioni')
+        lay = QVBoxLayout(d)
+        top = QHBoxLayout()
+        icon = QLabel()
+        icon.setPixmap(self.windowIcon().pixmap(64, 64))
+        icon.setAlignment(Qt.AlignmentFlag.AlignTop)
+        top.addWidget(icon)
+        text = QLabel(
+            f'<h3>Gestore Tag e Autori</h3>'
+            f'<p><b>Versione {APP_VERSION}</b> ({escape(how)})<br>'
+            f'Calibre {escape(calibre_version)}</p>'
+            '<p>Gestisce tag, autori e nazionalità dei libri di una libreria Calibre.</p>'
+            f'<p>Software libero, licenza GNU GPL v3 o successiva.<br>'
+            f'<a href="{APP_URL}">Pagina del progetto</a> · '
+            f'<a href="{APP_URL}/releases">Nuove versioni</a></p>'
+            f'<table>{table}</table>')
+        text.setTextFormat(Qt.TextFormat.RichText)
+        text.setOpenExternalLinks(True)
+        text.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        text.setMinimumWidth(480)
+        top.addWidget(text, 1)
+        lay.addLayout(top)
+        bb = QDialogButtonBox()
+        bb.addButton('Chiudi', QDialogButtonBox.ButtonRole.RejectRole)
+        bb.rejected.connect(d.reject)
+        lay.addWidget(bb)
+        d.exec()
+
     def show_log(self):
         d = QDialog(self)
         d.setWindowTitle('Registro delle modifiche')
@@ -3775,6 +3825,7 @@ def main(argv):
     # delle applicazioni la associa al lanciatore gestore-calibre.desktop.
     app = QApplication.instance() or QApplication(['gestore-calibre'])
     app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
     app.setDesktopFileName('gestore-calibre')
     app.setStyle('Fusion')
     app._it_buttons = ItalianButtons(app)
