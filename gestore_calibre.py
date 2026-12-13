@@ -24,6 +24,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -71,6 +73,17 @@ MAX_BACKUPS = 30
 USER_AGENT = 'GestoreTagCalibre/1.1 (strumento personale per Calibre)'
 # Funzione chiamata quando il server chiede di aspettare (impostata dall'interfaccia).
 on_wait = None
+# Impostato da «Interrompi» o dalla chiusura: ferma subito attese e tentativi di rete.
+lookup_stop = threading.Event()
+
+
+class LookupStopped(Exception):
+    """La ricerca online è stata interrotta dall'utente."""
+
+
+def _sleep(seconds):
+    if lookup_stop.wait(max(0, seconds)):
+        raise LookupStopped()
 
 
 def user_agent():
@@ -83,7 +96,7 @@ def user_agent():
 def _wait(seconds, why):
     if on_wait:
         on_wait(f'{why}: attendo {int(seconds)} secondi…')
-    time.sleep(seconds)
+    _sleep(seconds)
 
 # Nomi di nazione (in italiano) riconosciuti come "tag di nazione".
 COUNTRIES = set('''
@@ -178,10 +191,17 @@ def load_json(path, default):
 
 def save_json(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    # file temporaneo unico: due thread che salvano insieme non si pestano i piedi
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path),
+                               prefix=os.path.basename(path) + '.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def calibre_library_from_prefs():
@@ -385,7 +405,7 @@ _pace = {'interval': BASE_INTERVAL, 'last': 0.0, 'ok': 0}
 def _throttle():
     delay = _pace['last'] + _pace['interval'] - time.monotonic()
     if delay > 0:
-        time.sleep(delay)
+        _sleep(delay)
     _pace['last'] = time.monotonic()
 
 
@@ -439,7 +459,7 @@ def api_get(host, params):
         except OSError:
             if attempt == attempts - 1:
                 raise
-            time.sleep(3 * (attempt + 1))
+            _sleep(3 * (attempt + 1))
     raise RuntimeError(f'{host} non risponde')
 
 
@@ -844,9 +864,11 @@ class LookupWorker(QThread):
 
     def stop(self):
         self._stop = True
+        lookup_stop.set()
 
     def run(self):
         global on_wait
+        lookup_stop.clear()
         on_wait = self.waiting.emit
         try:
             self._run()
@@ -869,6 +891,8 @@ class LookupWorker(QThread):
             if needs_lookup(info):
                 try:
                     info = lookup_author(name, titles)
+                except LookupStopped:
+                    break           # interrotta: nessun risultato (né falso «non trovato»)
                 except Exception as e:
                     self.failed.emit(f'{name}: {e}')
                     info = None
@@ -2053,6 +2077,8 @@ class NationalityTab(QWidget):
         self.status.setText(f'Ricerca in corso: {n} di {total}…')
 
     def on_finished(self):
+        if self.worker:
+            self.worker.wait()
         self.search_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.worker = None
@@ -2126,8 +2152,10 @@ class NationalityTab(QWidget):
     def shutdown(self):
         if self.worker:
             self.worker.stop()
-            self.worker.wait(5000)
-        save_json(WIKIDATA_CACHE, self.cache)
+            # una richiesta già partita può durare fino a 20 s (timeout di rete)
+            self.worker.wait(25000)
+        if not self.worker or self.worker.isFinished():
+            save_json(WIKIDATA_CACHE, self.cache)   # altrimenti la salva il thread
         save_json(MANUAL_FILE, self.manual)
 
 
