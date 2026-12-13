@@ -2945,12 +2945,23 @@ class MainWindow(QMainWindow):
             self.insync_btn.setToolTip('Insync non risponde: forse non è avviato.')
         self.insync_btn.setEnabled(state is not None)
 
+    def _remember_insync_pause(self, mine):
+        """Segna su disco se la pausa è dell'app: così viene ripresa anche se l'app
+        si è chiusa male (crash, PC spento) e Insync è rimasto in pausa."""
+        self.insync_paused_by_me = mine
+        cfg = load_json(CONFIG_FILE, {})
+        if mine:
+            cfg['insync_in_pausa_da_app'] = True
+        else:
+            cfg.pop('insync_in_pausa_da_app', None)
+        save_json(CONFIG_FILE, cfg)
+
     def toggle_insync(self):
         if getattr(self, '_insync_state', None) == 'PAUSED':
             insync_command('resume')
-            self.insync_paused_by_me = False
+            self._remember_insync_pause(False)
         elif insync_command('pause'):
-            self.insync_paused_by_me = True
+            self._remember_insync_pause(True)
         self.update_insync_button()
 
     def pause_insync_at_startup(self):
@@ -2963,16 +2974,26 @@ class MainWindow(QMainWindow):
             return
         state = insync_state()
         if state and state != 'PAUSED' and insync_command('pause'):
-            self.insync_paused_by_me = True
+            self._remember_insync_pause(True)
             self.log('Insync messo in pausa all\'apertura')
             state = 'PAUSED'
+        elif state == 'PAUSED' and load_json(CONFIG_FILE, {}).get('insync_in_pausa_da_app'):
+            # pausa rimasta da una chiusura anomala dell'app: è ancora nostra
+            self.insync_paused_by_me = True
+            self.log('Insync era ancora in pausa dall\'ultima volta: verrà ripreso alla chiusura')
+            self.statusBar().showMessage(
+                'Insync era rimasto in pausa dall\'ultima volta (l\'app non si era chiusa '
+                'bene): verrà ripreso alla chiusura.', 15000)
         self.update_insync_button(state)
 
     def resume_insync_if_mine(self):
-        if self.insync_paused_by_me and insync_state() == 'PAUSED':
-            insync_command('resume')
+        if not self.insync_paused_by_me:
+            return
+        if insync_state() == 'PAUSED':
+            if not insync_command('resume'):
+                return            # resta segnato: ci riprova alla prossima apertura
             self.log('Insync ripreso alla chiusura')
-        self.insync_paused_by_me = False
+        self._remember_insync_pause(False)
 
     # -- contatto per Wikidata/Wikipedia
     def ask_contact(self, first_time=False):
