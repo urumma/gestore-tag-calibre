@@ -246,8 +246,16 @@ def calibre_gui_running():
                 argv = f.read().split(b'\0')
         except OSError:
             continue
-        if argv and os.path.basename(argv[0].decode(errors='replace')) == 'calibre':
+        args = [os.path.basename(x.decode(errors='replace')) for x in argv if x]
+        if not args:
+            continue
+        if args[0] == 'calibre':
             return True
+        # Calibre installato con apt: «/usr/bin/python3 /usr/bin/calibre»
+        if args[0].startswith('python'):
+            rest = [x for x in args[1:] if not x.startswith('-')]
+            if rest and rest[0] == 'calibre':
+                return True
     return False
 
 
@@ -1787,6 +1795,15 @@ class NationalityTab(QWidget):
         self.intro = QLabel()
         self.intro.setObjectName('intro')
         self.intro.setWordWrap(True)
+        self.intro.linkActivated.connect(lambda _: show_help(
+            self, 'Nazionalità autori: comandi',
+            '• Doppio clic su «Nazione da usare» per sceglierla dal menu: le scelte fatte a '
+            'mano vengono ricordate.\n'
+            '• Doppio clic sulla proposta Wikidata per aprire la pagina.\n'
+            '• Tasto destro su una riga per togliere o sostituire una nazione nei libri '
+            'dell\'autore, o per cercarlo sul web.\n'
+            '• «Cerca online gli autori visibili» cerca su Wikidata e Wikipedia solo le righe '
+            'che vedi; «Interrompi» la ferma quando vuoi.'))
         lay.addWidget(self.intro)
 
         opts = QHBoxLayout()
@@ -1914,12 +1931,9 @@ class NationalityTab(QWidget):
             'Autori con nazioni diverse tra i loro libri. Spesso è una doppia cittadinanza '
             'voluta (es. Cile e Stati Uniti): in quel caso lascia la riga senza spunta. '
             'Per gli errori, spunta e premi «Uniforma»: le altre nazioni verranno tolte '
-            'dai libri di quell\'autore. Con «Cerca» la ricerca online aiuta a scegliere.',
+            'dai libri di quell\'autore. La ricerca online aiuta a scegliere.',
             'Tutti gli autori. La nazione viene aggiunta solo ai libri che non ne hanno già una.',
-        ][m] + '\nDoppio clic su «Nazione da usare» per sceglierla dal menu: le scelte fatte '
-               'a mano vengono ricordate. Doppio clic sulla proposta Wikidata apre la pagina.\n'
-               'Tasto destro su una riga per togliere o sostituire una nazione nei libri '
-               'dell\'autore.')
+        ][m] + '  ' + HELP_LINK)
         self.apply_btn.setText('Uniforma la nazione nei libri' if m == 2
                                else 'Aggiungi ai libri senza nazione')
         if not self.win.lib:
@@ -2342,11 +2356,16 @@ class AuthorCleanupTab(QWidget):
         self._filling = False
         lay = QVBoxLayout(self)
         intro = QLabel(
-            'Correzioni proposte per i nomi degli autori: doppioni (anche senza accenti o con '
-            'nome e cognome invertiti), «Cognome, Nome», iniziali, punteggiatura, maiuscole.\n'
-            'Spunta le correzioni da applicare (⚠ = da controllare con attenzione). Puoi '
-            'modificare il nome corretto con un doppio clic. Se il nome corretto esiste già, '
-            'i due autori vengono uniti.')
+            'Correzioni proposte per i nomi degli autori: spunta quelle da applicare '
+            '(⚠ = da controllare con attenzione).  ' + HELP_LINK)
+        intro.linkActivated.connect(lambda _: show_help(
+            self, 'Pulizia autori: come funziona',
+            'Vengono proposti: doppioni (anche senza accenti o con nome e cognome '
+            'invertiti), nomi scritti «Cognome, Nome», iniziali, punteggiatura, '
+            'maiuscole.\n\n'
+            '• Doppio clic sul nome corretto per modificarlo.\n'
+            '• Se il nome corretto esiste già, i due autori vengono uniti.\n'
+            '• «Ignora selezionati» toglie dall\'elenco i nomi giusti così come sono.'))
         intro.setWordWrap(True)
         intro.setObjectName('intro')
         lay.addWidget(intro)
@@ -2707,6 +2726,13 @@ class ItalianButtons(QTranslator):
 
     def isEmpty(self):
         return False
+
+
+HELP_LINK = '<a href="#aiuto">Come funziona…</a>'
+
+
+def show_help(parent, title, text):
+    QMessageBox.information(parent, title, text)
 
 
 def check_library_db(path):
@@ -3314,6 +3340,10 @@ class MainWindow(QMainWindow):
             self.update_insync_button()
             return
         state = insync_state()
+        if state is None and getattr(self, '_insync_retries', 0) < 3:
+            # Insync forse si sta ancora avviando (app aperta subito dopo il login)
+            self._insync_retries = getattr(self, '_insync_retries', 0) + 1
+            QTimer.singleShot(10000, self.pause_insync_at_startup)
         if state and state != 'PAUSED' and insync_command('pause'):
             self._remember_insync_pause(True)
             self.log('Insync messo in pausa all\'apertura')
@@ -3326,6 +3356,44 @@ class MainWindow(QMainWindow):
                 'Insync era rimasto in pausa dall\'ultima volta (l\'app non si era chiusa '
                 'bene): verrà ripreso alla chiusura.', 15000)
         self.update_insync_button(state)
+
+    def insync_guard(self):
+        """Prima di scrivere: se Insync non è in pausa sulla libreria sincronizzata,
+        propone di metterlo in pausa. False = non scrivere."""
+        if (getattr(self, '_insync_ok_session', False) or not insync_available()
+                or not self.lib or not under_insync(self.lib.path)
+                or not load_json(CONFIG_FILE, {}).get('pausa_insync_automatica', True)):
+            return True
+        state = insync_state()
+        self.update_insync_button(state, query=False)
+        if state == 'PAUSED':
+            return True
+        why = ('Insync non risponde (forse si sta ancora avviando)' if state is None
+               else 'Insync sta sincronizzando la cartella della libreria')
+        box = QMessageBox(QMessageBox.Icon.Warning, 'Insync attivo',
+                          f'{why}: se scarica una versione di metadata.db mentre l\'app scrive, '
+                          'le modifiche possono andare perse o creare un conflitto.\n\n'
+                          'Conviene metterlo in pausa (verrà ripreso alla chiusura dell\'app).',
+                          parent=self)
+        pause = box.addButton('Metti in pausa e continua', QMessageBox.ButtonRole.AcceptRole)
+        go = box.addButton('Continua senza pausa', QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton('Non fare niente', QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(pause)
+        box.exec()
+        if box.clickedButton() is pause:
+            if insync_command('pause') and insync_state() == 'PAUSED':
+                self._remember_insync_pause(True)
+                self.log('Insync messo in pausa prima di una modifica')
+                self.update_insync_button('PAUSED', query=False)
+                return True
+            QMessageBox.warning(self, 'Insync', 'Non sono riuscito a mettere in pausa Insync: '
+                                'modifica non fatta. Riprova tra poco.')
+            self.update_insync_button()
+            return False
+        if box.clickedButton() is go:
+            self._insync_ok_session = True      # non lo richiedo fino alla chiusura
+            return True
+        return False
 
     def resume_insync_if_mine(self):
         if not self.insync_paused_by_me:
@@ -3542,7 +3610,7 @@ class MainWindow(QMainWindow):
         save_json(UNDO_FILE, {'librerie': allu})
 
     def write(self, action, desc='Modifica'):
-        if self.read_only():
+        if self.read_only() or not self.insync_guard():
             return
         try:
             dest = self.lib.backup()
@@ -3600,7 +3668,7 @@ class MainWindow(QMainWindow):
         self.reload()
 
     def undo(self):
-        if not self.undo_stack or self.read_only():
+        if not self.undo_stack or self.read_only() or not self.insync_guard():
             return
         rec = self.undo_stack[-1]
         n = len(rec['books'])
