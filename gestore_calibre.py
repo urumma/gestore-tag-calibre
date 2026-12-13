@@ -16,6 +16,7 @@ Avvio:  calibre-debug -e gestore_calibre.py  [-- --library /percorso/libreria]
 
 import difflib
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -58,6 +59,10 @@ _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 LIBRARY_BACKUP_DIR = os.path.join(_APP_DIR if os.access(_APP_DIR, os.W_OK) else DATA_DIR,
                                   'backup-libreria')
 LIBRARY_BACKUP_DAYS = 10
+# File tolti o sostituiti nella copia: spostati in una cartella «.rimossi» (ultime N volte)
+LIBRARY_BACKUP_KEEP_REMOVED = 3
+# Oltre questa quota di file tolti/sostituiti il backup si ferma e chiede conferma
+LIBRARY_BACKUP_MAX_CHANGES = (20, 0.05)
 # Cartelle/file di Calibre che non servono nella copia (si ricreano da soli)
 BACKUP_SKIP = {'.caltrash', 'full-text-search.db', 'full-text-search.db-wal',
                'full-text-search.db-shm', 'metadata.db-wal', 'metadata.db-shm',
@@ -603,8 +608,27 @@ def needs_lookup(info):
 
 # ---------------------------------------------------------------- copia della libreria
 
+def _same_path(a, b):
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def inside_backup_dir(lib_path):
+    """La «libreria» è in realtà una delle copie di backup?"""
+    root = os.path.realpath(LIBRARY_BACKUP_DIR)
+    p = os.path.realpath(lib_path)
+    return p == root or p.startswith(root + os.sep)
+
+
 def library_backup_dest(lib_path):
-    return os.path.join(LIBRARY_BACKUP_DIR, os.path.basename(os.path.normpath(lib_path)))
+    """Cartella della copia: il nome della libreria, oppure nome + codice breve se
+    quella cartella contiene già la copia di un'altra libreria con lo stesso nome."""
+    name = os.path.basename(os.path.normpath(lib_path))
+    dest = os.path.join(LIBRARY_BACKUP_DIR, name)
+    owner = load_json(os.path.join(dest, 'ultimo-backup.json'), {}).get('libreria')
+    if owner and not _same_path(owner, lib_path):
+        code = hashlib.sha1(os.path.realpath(lib_path).encode()).hexdigest()[:6]
+        dest = os.path.join(LIBRARY_BACKUP_DIR, f'{name}-{code}')
+    return dest
 
 
 def library_backup_info(lib_path):
@@ -644,8 +668,9 @@ class LibraryBackupWorker(QThread):
         super().__init__()
         self.src = src
         self.dest = library_backup_dest(src)
-        self.force = force          # ignora il controllo «troppi libri in meno»
-        self.too_few = False
+        self.force = force          # ignora i controlli «troppi libri/file in meno»
+        self.too_few = False        # True se serve la conferma dell'utente
+        self.question = ''          # domanda da fare all'utente in quel caso
         self._stop = False
 
     def stop(self):
@@ -669,6 +694,9 @@ class LibraryBackupWorker(QThread):
         return ok, books
 
     def _run(self):
+        if inside_backup_dir(self.src):
+            return False, ('Backup non fatto: la libreria aperta è una copia di backup. '
+                           'Apri la libreria vera con Strumenti ▸ Cambia libreria….')
         src_db = os.path.join(self.src, 'metadata.db')
         if not os.path.exists(src_db):
             return False, 'Backup non fatto: metadata.db non trovato nella libreria.'
@@ -677,10 +705,16 @@ class LibraryBackupWorker(QThread):
             return False, ('Backup non fatto: il database della libreria sembra danneggiato. '
                            'La copia precedente è stata lasciata com\'era.')
         prev = load_json(os.path.join(self.dest, 'ultimo-backup.json'), {})
-        if not self.force and prev.get('libri') and books < prev['libri'] * 0.8:
+        prev_books = prev.get('libri')
+        old_db = os.path.join(self.dest, 'metadata.db')
+        if not prev_books and os.path.exists(old_db):
+            prev_books = self._check_db(old_db)[1]   # manca il riepilogo: leggo la copia
+        if not self.force and prev_books and books < prev_books * 0.8:
             self.too_few = True
+            self.question = ('Hai tolto tu quei libri e vuoi aggiornare comunque la copia? '
+                             f'I file tolti finiranno nella cartella «{self.removed_root()}».')
             return False, (f'Backup non fatto: la libreria ora ha {books} libri, la copia '
-                           f"ne ha {prev['libri']}. Se non li hai tolti tu, controlla la "
+                           f"ne ha {prev_books}. Se non li hai tolti tu, controlla la "
                            'libreria su Drive: la copia buona è stata lasciata com\'era.')
         os.makedirs(self.dest, exist_ok=True)
         files = _source_files(self.src)
@@ -688,36 +722,64 @@ class LibraryBackupWorker(QThread):
         old = {os.path.relpath(os.path.join(r, f), self.dest)
                for r, _, fs in os.walk(self.dest) for f in fs}
         old -= {'metadata.db', 'metadata.db.precedente', 'ultimo-backup.json'}
-        total, copied, size = len(files) + 1, 0, 0
-        for n, (rel, full) in enumerate(sorted(files.items()), 1):
-            if self._stop:
-                return False, 'Backup interrotto: verrà completato la prossima volta.'
+        # 1) piano: file nuovi, cambiati (la copia verrebbe sostituita) e tolti
+        plan, changed, skipped = [], 0, 0
+        for rel, full in sorted(files.items()):
+            try:
+                st = os.stat(full)
+            except FileNotFoundError:   # sparito nel frattempo (es. autore rinominato)
+                skipped += 1
+                continue
             target = os.path.join(self.dest, rel)
-            st = os.stat(full)
-            size += st.st_size
             try:
                 tst = os.stat(target)
+                exists = True
                 same = tst.st_size == st.st_size and int(tst.st_mtime) == int(st.st_mtime)
             except OSError:
-                same = False
+                exists = same = False
+            changed += exists and not same
+            plan.append((rel, full, st.st_size, exists, same))
+        gone = sorted(old - set(files))
+        limit = max(LIBRARY_BACKUP_MAX_CHANGES[0], int(len(old) * LIBRARY_BACKUP_MAX_CHANGES[1]))
+        if not self.force and old and len(gone) + changed > limit:
+            self.too_few = True
+            self.question = ('Hai fatto tu queste modifiche (libri tolti o cambiati) e vuoi '
+                             'aggiornare comunque la copia? I file vecchi non vengono '
+                             f'cancellati: finiscono nella cartella «{self.removed_root()}».')
+            return False, (f'Backup non fatto: rispetto alla copia mancano {len(gone)} file e '
+                           f'{changed} sono cambiati. Può essere un problema della '
+                           'sincronizzazione con Drive: la copia buona è stata lasciata '
+                           'com\'era.')
+        # 2) esecuzione: i file vecchi vanno in quarantena, non vengono cancellati
+        quarantine = os.path.join(self.removed_root(), datetime.now().strftime('%Y%m%d-%H%M%S'))
+        total, copied, moved, size = len(plan) + 1, 0, 0, 0
+        for n, (rel, full, fsize, exists, same) in enumerate(plan, 1):
+            if self._stop:
+                return False, 'Backup interrotto: verrà completato la prossima volta.'
+            size += fsize
             if not same:
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                shutil.copy2(full, target + '.tmp')
-                os.replace(target + '.tmp', target)
-                copied += 1
+                target = os.path.join(self.dest, rel)
+                try:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    shutil.copy2(full, target + '.tmp')
+                    if exists:
+                        self._to_quarantine(target, quarantine, rel)
+                        moved += 1
+                    os.replace(target + '.tmp', target)
+                    copied += 1
+                except FileNotFoundError:
+                    skipped += 1
+                    if os.path.exists(target + '.tmp'):
+                        os.remove(target + '.tmp')
             if n % 50 == 0:
                 self.progress.emit(n, total)
-        # file tolti dalla libreria: li tolgo anche dalla copia
-        removed = 0
-        for rel in old - set(files):
-            try:
-                os.remove(os.path.join(self.dest, rel))
-                removed += 1
-            except OSError:
-                pass
+        for rel in gone:
+            self._to_quarantine(os.path.join(self.dest, rel), quarantine, rel)
+            moved += 1
         for root, dirs, fs in os.walk(self.dest, topdown=False):
             if root != self.dest and not os.listdir(root):
                 os.rmdir(root)
+        self._prune_quarantine()
         # database: copia coerente con l'API di sqlite; tengo anche la versione precedente
         db = os.path.join(self.dest, 'metadata.db')
         if os.path.exists(db):
@@ -737,8 +799,35 @@ class LibraryBackupWorker(QThread):
             'libri': books, 'file': total, 'byte': size})
         human = (f'{size / 1024 ** 3:.1f} GB' if size >= 1024 ** 3
                  else f'{size / 1024 ** 2:.0f} MB')
-        return True, (f'Backup della libreria completato: {books} libri, {human} '
-                      f'({copied} file copiati, {removed} tolti).')
+        msg = (f'Backup della libreria completato: {books} libri, {human} '
+               f'({copied} file copiati, {len(gone)} tolti')
+        if moved:
+            msg += f'; versioni vecchie conservate in «{os.path.basename(self.removed_root())}»'
+        if skipped:
+            msg += f'; {skipped} saltati perché spostati durante la copia'
+        return True, msg + ').'
+
+    def removed_root(self):
+        """Quarantena dei file tolti o sostituiti, accanto alla copia (non dentro)."""
+        return self.dest + '.rimossi'
+
+    def _to_quarantine(self, path, quarantine, rel):
+        dst = os.path.join(quarantine, rel)
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.replace(path, dst)
+        except FileNotFoundError:
+            pass
+
+    def _prune_quarantine(self):
+        root = self.removed_root()
+        try:
+            runs = sorted(d for d in os.listdir(root)
+                          if os.path.isdir(os.path.join(root, d)))
+        except FileNotFoundError:
+            return
+        for d in runs[:-LIBRARY_BACKUP_KEEP_REMOVED]:
+            shutil.rmtree(os.path.join(root, d), ignore_errors=True)
 
 
 class LookupWorker(QThread):
@@ -2951,6 +3040,7 @@ class MainWindow(QMainWindow):
     def library_backup_done(self, ok, msg):
         self.backup_worker.wait()
         too_few = self.backup_worker.too_few
+        question = self.backup_worker.question
         self.backup_worker = None
         self.backup_btn.setEnabled(True)
         self.backup_btn.setText('Backup libreria adesso…')
@@ -2958,8 +3048,7 @@ class MainWindow(QMainWindow):
         self.log(msg)
         self.statusBar().showMessage(msg, 15000)
         if too_few:
-            if self.confirm(msg + '\n\nHai tolto tu quei libri e vuoi aggiornare comunque '
-                                  'la copia? (I libri mancanti verranno tolti anche dal backup.)'):
+            if self.confirm(msg + '\n\n' + question):
                 self.start_library_backup(force=True)
         elif not ok and not msg.startswith('Backup interrotto'):
             QMessageBox.warning(self, 'Backup della libreria', msg)
