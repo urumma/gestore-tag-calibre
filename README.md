@@ -17,7 +17,7 @@ App desktop (Qt) per mettere ordine nei tag e negli autori di una libreria
   ricavata dai tag già presenti oppure cercata su Wikidata e Wikipedia.
   Le scelte fatte a mano vengono ricordate. Con il tasto destro su un autore
   si può togliere o sostituire una nazione nei suoi libri.
-- **Annulla**: ogni modifica si può annullare (fino alle ultime 30) e viene
+- **↶ Annulla ultima modifica**: ogni modifica si può annullare (fino alle ultime 30) e viene
   annotata nel registro.
 
 ## Sicurezza dei dati
@@ -83,6 +83,8 @@ da indicare come contatto, come chiede la policy di Wikimedia per gli strumenti
 automatici: senza, le ricerche vengono rallentate molto. Si cambia da
 «Strumenti ▸ Contatto per Wikidata…» e resta salvato solo sul computer
 dell'utente (`~/.config/gestore-calibre/config.json`).
+Per riconoscere l'autore giusto vengono inviati il suo nome e il titolo di
+un suo libro. Con molti autori l'app chiede conferma e stima la durata.
 
 ## Licenza
 

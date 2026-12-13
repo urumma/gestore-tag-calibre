@@ -37,8 +37,8 @@ from qt.core import (
     QAbstractItemView, QAction, QApplication, QCheckBox, QComboBox, QDesktopServices,
     QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QIcon,
     QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox,
-    QProgressBar, QPushButton, QSizePolicy, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
-    QTabWidget, QThread, QTimer, QTreeWidget, QTreeWidgetItem, QUrl,
+    QProcess, QProgressBar, QPushButton, QSizePolicy, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
+    QTabWidget, QThread, QTimer, QTranslator, QTreeWidget, QTreeWidgetItem, QUrl,
     QVBoxLayout, QWidget, Qt, pyqtSignal,
 )
 
@@ -1325,6 +1325,14 @@ class TranslateTagsDialog(QDialog):
         lay.addWidget(bb)
         self._filling = False
 
+    def accept(self):
+        if not any(self.table.item(r, self.COL_CHECK).checkState() == Qt.CheckState.Checked
+                   for r in range(self.table.rowCount())):
+            QMessageBox.information(self, 'Traduci', 'Spunta almeno un tag da tradurre, '
+                                    'oppure premi «Annulla».')
+            return
+        super().accept()
+
     def update_effect(self, r):
         name = self.table.item(r, self.COL_NAME).text()
         tgt = self.table.item(r, self.COL_TARGET).text().strip()
@@ -1443,6 +1451,21 @@ class SimilarDialog(QDialog):
             it.setText(0, f'→ unito in «{target.strip()}»')
             it.setData(0, Qt.ItemDataRole.UserRole, None)
             self.planned.setText(f'Unioni pianificate: {len(self.merges)}')
+
+    def accept(self):
+        it = self.tree.currentItem()
+        if it is not None and it.parent() is not None:
+            it = it.parent()
+        pending = it is not None and it.data(0, Qt.ItemDataRole.UserRole)
+        if pending and QMessageBox.question(
+                self, 'Nomi simili', 'Hai selezionato un gruppo ma non l\'hai unito. '
+                'Vuoi scegliere ora il nome da tenere?') == QMessageBox.StandardButton.Yes:
+            self.merge_group()
+        if not self.merges:
+            QMessageBox.information(self, 'Nomi simili', 'Nessuna unione pianificata: '
+                                    'seleziona un gruppo e premi «Unisci gruppo…».')
+            return
+        super().accept()
 
 
 class ItemsTab(QWidget):
@@ -1583,6 +1606,7 @@ class ItemsTab(QWidget):
         if len(ids) != 1:
             if len(ids) > 1:
                 return self.merge()
+            QMessageBox.information(self, 'Rinomina', 'Seleziona prima una voce della tabella.')
             return
         old = self.data[ids[0]][0]
         new, ok = QInputDialog.getText(self, 'Rinomina', f'Nuovo nome per «{old}»:', text=old)
@@ -1616,8 +1640,10 @@ class ItemsTab(QWidget):
     def delete(self):
         ids = self.selected_ids()
         if not ids:
+            QMessageBox.information(self, 'Elimina', 'Seleziona prima uno o più tag '
+                                    '(Ctrl+clic per sceglierne più di uno).')
             return
-        names = ', '.join(self.data[i][0] for i in ids[:10]) + ('…' if len(ids) > 10 else '')
+        names = short_list(self.data[i][0] for i in ids)
         if self.win.confirm(f'Eliminare {len(ids)} tag ({names}) da tutti i libri?\n'
                             f'Libri modificati: {self.affected_books(ids)}'):
             self.win.write(lambda lib: lib.remove_tags(ids), f'Tag: eliminati {names}')
@@ -1636,6 +1662,7 @@ class ItemsTab(QWidget):
     def edit_sort(self):
         ids = self.selected_ids()
         if len(ids) != 1:
+            QMessageBox.information(self, 'Ordinamento', 'Seleziona un solo autore.')
             return
         i = ids[0]
         new, ok = QInputDialog.getText(self, 'Ordinamento autore',
@@ -1660,14 +1687,20 @@ class ItemsTab(QWidget):
             return
         if self.win.read_only():
             return
-        mapping = {}
+        mapping, lines = {}, []
         for g, target in d.merges:
+            lines.append(f'{target} ← ' + ', '.join(self.data[i][0] for i in g
+                                                     if self.data[i][0] != target))
             for i in g:
                 if self.data[i][0] != target:
                     mapping[i] = target
-        if mapping:
+        gruppi = 'gruppo' if len(d.merges) == 1 else 'gruppi'
+        if mapping and self.win.confirm(
+                f'Unire {len(d.merges)} {gruppi} di nomi simili?\n\n{short_list(lines, 5)}\n\n'
+                f'Libri modificati: {self.affected_books(list(mapping))}',
+                details='\n'.join(lines)):
             self.win.write(lambda lib: lib.rename(self.field, mapping),
-                           f'{self.kind()}: unite {len(d.merges)} coppie di nomi simili')
+                           f'{self.kind()}: uniti {len(d.merges)} {gruppi} di nomi simili')
 
     def translate(self):
         d = TranslateTagsDialog(self, self.data)
@@ -1798,7 +1831,7 @@ class NationalityTab(QWidget):
         lay.addWidget(self.table, 1)
 
         row = QHBoxLayout()
-        self.search_btn = QPushButton('Cerca su Wikidata/Wikipedia')
+        self.search_btn = QPushButton('Cerca online gli autori visibili')
         self.search_btn.clicked.connect(self.start_lookup)
         row.addWidget(self.search_btn)
         self.stop_btn = QPushButton('Interrompi')
@@ -1831,6 +1864,7 @@ class NationalityTab(QWidget):
         ids = lib.cache.all_book_ids()
         all_tags = lib.cache.all_field_for('tags', ids)
         all_authors = lib.cache.all_field_for('authors', ids)
+        known = self.known_countries()
         self.shared_books = {b for b in ids if len(all_authors.get(b) or ()) > 1}
         stats = {}
         for aid, (name, cnt) in lib.items('authors').items():
@@ -1839,7 +1873,7 @@ class NationalityTab(QWidget):
             books = lib.books_for('authors', aid)
             by_country, own_country, missing = {}, {}, 0
             for b in books:
-                ctags = [t for t in (all_tags.get(b) or ()) if t in COUNTRIES]
+                ctags = [t for t in (all_tags.get(b) or ()) if t in known]
                 if not ctags:
                     missing += 1
                 for t in ctags:
@@ -1849,6 +1883,10 @@ class NationalityTab(QWidget):
             stats[aid] = {'name': name, 'books': books, 'by_country': by_country,
                           'own_country': own_country, 'missing': missing}
         return stats
+
+    def known_countries(self):
+        """Le nazioni dell'elenco più quelle scelte a mano (es. «Hong Kong»)."""
+        return COUNTRIES | {c for c in self.manual.values() if isinstance(c, str) and c}
 
     def tick_key(self, name):
         return (self.mode.currentIndex(), name)
@@ -2122,7 +2160,8 @@ class NationalityTab(QWidget):
                 q += f'\n\nAttenzione: «{new}» non è nell\'elenco delle nazioni.'
             desc = f'Nazionalità: «{country}» → «{new}» in {n} di {name}'
         else:
-            left = sum(1 for t in changes.values() if not any(x in COUNTRIES for x in t))
+            known = self.known_countries()
+            left = sum(1 for t in changes.values() if not any(x in known for x in t))
             q = f'Togliere «{country}» da {n} di {name}?'
             if left:
                 q += ('\n\n1 libro resterà senza nazione.' if left == 1
@@ -2161,6 +2200,13 @@ class NationalityTab(QWidget):
         if not authors:
             self.status.setText('Nessun autore visibile da cercare online.')
             return
+        if len(authors) > 50:
+            lo, hi = max(1, len(authors) * 2 // 60), max(2, len(authors) * 6 // 60)
+            if not self.win.confirm(
+                    f'Cercare online {len(authors)} autori su Wikidata e Wikipedia?\n\n'
+                    f'Ci vorranno circa {lo}–{hi} minuti (2–6 secondi per autore). Puoi '
+                    'interrompere quando vuoi: i risultati già trovati restano.'):
+                return
         self.worker = LookupWorker(authors, self.cache)
         self.worker.progress.connect(self.on_progress)
         self.worker.result.connect(self.show_result)
@@ -2206,6 +2252,7 @@ class NationalityTab(QWidget):
     def apply(self):
         lib = self.win.lib
         uniform = self.mode.currentIndex() == 2
+        known = self.known_countries()
         original, chosen = {}, {}   # libro -> tag originali / nazioni scelte
         authors, unknown, hidden, applied = 0, set(), 0, []
         for aid, r in self.rows.items():
@@ -2223,7 +2270,7 @@ class NationalityTab(QWidget):
                 unknown.add(tag)
             for b in self.stats[aid]['books']:
                 orig = original.setdefault(b, lib.tags_of(b))
-                if not uniform and any(t in COUNTRIES for t in orig):
+                if not uniform and any(t in known for t in orig):
                     continue   # il libro ha già una nazione: non lo tocco
                 chosen.setdefault(b, [])
                 if tag not in chosen[b]:
@@ -2235,10 +2282,10 @@ class NationalityTab(QWidget):
             if uniform and b in self.shared_books:
                 # libro con più autori: aggiungo la nazione ma lascio quelle dei coautori
                 keep = [t for t in orig if t not in tags]
-                shared += any(t in COUNTRIES and t not in tags for t in orig)
+                shared += any(t in known and t not in tags for t in orig)
             elif uniform:
-                keep = [t for t in orig if t not in COUNTRIES and t not in tags]
-                removed += sum(1 for t in orig if t in COUNTRIES and t not in tags)
+                keep = [t for t in orig if t not in known and t not in tags]
+                removed += sum(1 for t in orig if t in known and t not in tags)
             else:
                 keep = [t for t in orig if t not in tags]
             new = tuple(keep + [t for t in orig if t in tags] +
@@ -2491,11 +2538,12 @@ class AuthorCleanupTab(QWidget):
             return
         books = sum(len(self.win.lib.books_for('authors', a)) for a in mapping)
         note = '\n\n' + hidden_note(hidden) if hidden else ''
-        if self.win.confirm(f'Applicare {len(mapping)} correzioni ai nomi degli autori?\n\n'
+        corr = '1 correzione' if len(mapping) == 1 else f'{len(mapping)} correzioni'
+        if self.win.confirm(f'Applicare {corr} ai nomi degli autori?\n\n'
                             f'{short_list(lines)}\n\n'
                             f'Rinomine: {len(mapping) - merges}\nUnioni con autori esistenti: '
                             f'{merges}\nLibri interessati: {books}{note}\n\n'
-                            'Si può annullare con «↶ Annulla».', details='\n'.join(lines)):
+                            'Si può annullare con «↶ Annulla ultima modifica».', details='\n'.join(lines)):
             self.win.write(lambda lib: lib.rename('authors', mapping),
                            f'Pulizia autori: {len(mapping)} nomi corretti')
 
@@ -2644,6 +2692,23 @@ def hidden_note(n):
     return f'{n} righe spuntate ma nascoste dal filtro o dalla ricerca non vengono applicate.'
 
 
+class ItalianButtons(QTranslator):
+    """Traduce i pulsanti standard di Qt (OK, Cancel, Yes, No…): la versione di
+    Qt inclusa in Calibre non porta le traduzioni italiane."""
+    WORDS = {'OK': 'OK', '&OK': '&OK', 'Cancel': 'Annulla', '&Cancel': '&Annulla',
+             'Yes': 'Sì', '&Yes': '&Sì', 'No': 'No', '&No': '&No',
+             'Close': 'Chiudi', '&Close': '&Chiudi', 'Apply': 'Applica',
+             'Show Details...': 'Mostra dettagli…', 'Hide Details...': 'Nascondi dettagli…',
+             'Open': 'Apri', '&Open': '&Apri', 'Choose': 'Scegli', '&Choose': '&Scegli',
+             'Save': 'Salva', '&Save': '&Salva'}
+
+    def translate(self, context, text, disambiguation=None, n=-1):
+        return self.WORDS.get(text, '')
+
+    def isEmpty(self):
+        return False
+
+
 def check_library_db(path):
     """Controlla in sola lettura che metadata.db sia un database di Calibre."""
     con = sqlite3.connect(f"file:{os.path.join(path, 'metadata.db')}?mode=ro", uri=True)
@@ -2707,7 +2772,15 @@ class BooksTab(QWidget):
         self.tag_combo = QComboBox()
         self.tag_combo.setMinimumWidth(180)
         self.tag_combo.setMaxVisibleItems(25)
+        # si può scrivere per cercare il tag (basta una parte del nome)
+        self.tag_combo.setEditable(True)
+        self.tag_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.tag_combo.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+        self.tag_combo.completer().setCompletionMode(
+            self.tag_combo.completer().CompletionMode.PopupCompletion)
+        self.tag_combo.lineEdit().setPlaceholderText('(qualsiasi)')
         self.tag_combo.currentIndexChanged.connect(self.apply_filter)
+        self.tag_combo.lineEdit().editingFinished.connect(self.tag_typed)
         opts.addWidget(self.tag_combo)
         lay.addLayout(opts)
 
@@ -2798,10 +2871,28 @@ class BooksTab(QWidget):
             t.blockSignals(False)
         self.show_selection()
 
+    def chosen_tag(self):
+        """Il tag del filtro, solo se è uno dei tag esistenti."""
+        text = self.tag_combo.currentText().strip()
+        i = self.tag_combo.findText(text, Qt.MatchFlag.MatchFixedString)
+        return self.tag_combo.itemText(i) if i > 0 else None
+
+    def tag_typed(self):
+        text = self.tag_combo.currentText().strip()
+        i = self.tag_combo.findText(text, Qt.MatchFlag.MatchFixedString) if text else 0
+        if i < 0:      # testo che non è un tag: torno a «(qualsiasi)»
+            self.tag_combo.setCurrentIndex(0)
+        elif i != self.tag_combo.currentIndex():
+            self.tag_combo.setCurrentIndex(i)
+        else:
+            self.tag_combo.setEditText(self.tag_combo.itemText(i))
+        self.apply_filter()
+
     def apply_filter(self):
         q = norm_key(self.search.text())
         mode = self.show_combo.currentIndex()
-        tag = self.tag_combo.currentText() if self.tag_combo.currentIndex() > 0 else None
+        tag = self.chosen_tag()
+        known = self.win.nat_tab.known_countries() if hasattr(self.win, 'nat_tab') else COUNTRIES
         shown = 0
         for r in range(self.table.rowCount()):
             b = self.table.item(r, self.COL_TITLE).data(Qt.ItemDataRole.UserRole)
@@ -2813,14 +2904,15 @@ class BooksTab(QWidget):
             if ok and mode == 1:
                 ok = not tg
             elif ok and mode == 2:
-                ok = not any(x in COUNTRIES for x in tg)
+                ok = not any(x in known for x in tg)
             elif ok and mode == 3:
                 ok = len(tg) == 1
             if ok and tag:
                 ok = tag in tg
             self.table.setRowHidden(r, not ok)
             shown += ok
-        self.count_label.setText(f'{shown} libri visibili su {len(self.books)}'
+        self.count_label.setText(f'{n_libri(shown)} {"visibile" if shown == 1 else "visibili"} '
+                                 f'su {len(self.books)}'
                                  f'  •  selezionati: {len(self.selected_ids())}')
 
     def selected_ids(self):
@@ -2853,7 +2945,8 @@ class BooksTab(QWidget):
         counts = self.tag_counts(ids)
         for t, c in sorted(counts.items(), key=lambda x: (-x[1], x[0].lower())):
             self.sel_tags.addItem(f'{t}   ·   {c} di {len(ids)}')
-        self.sel_label.setText(f'Tag dei {len(ids)} libri selezionati' if ids
+        self.sel_label.setText(('Tag del libro selezionato' if len(ids) == 1 else
+                                f'Tag dei {len(ids)} libri selezionati') if ids
                                else 'Seleziona uno o più libri (Ctrl o Maiusc + clic)')
         self.count_label.setText(self.count_label.text().split('  •  ')[0]
                                  + f'  •  selezionati: {len(ids)}')
@@ -2866,7 +2959,7 @@ class BooksTab(QWidget):
             return
         all_tags = sorted({t for _, _, tg in self.books.values() for t in tg}, key=str.lower)
         tag, ok = QInputDialog.getItem(self, 'Aggiungi tag',
-                                       f'Tag da aggiungere a {len(ids)} libri\n'
+                                       f'Tag da aggiungere a {n_libri(len(ids))}\n'
                                        '(scegli dall\'elenco o scrivine uno nuovo):',
                                        [''] + all_tags, 0, True)
         tag = tag.strip()
@@ -2895,7 +2988,8 @@ class BooksTab(QWidget):
         opts = [f'{t}  ({n_libri(c)})' for t, c in
                 sorted(counts.items(), key=lambda x: (-x[1], x[0].lower()))]
         choice, ok = QInputDialog.getItem(self, 'Togli tag',
-                                          f'Tag da togliere dai {len(ids)} libri selezionati:',
+                                          ('Tag da togliere dal libro selezionato:' if len(ids) == 1 else
+                                           f'Tag da togliere dai {len(ids)} libri selezionati:'),
                                           opts, 0, False)
         if not ok:
             return
@@ -2951,7 +3045,7 @@ class MainWindow(QMainWindow):
                                      QSizePolicy.Policy.Preferred)
         titles.addWidget(self.lib_label)
         top.addLayout(titles, 1)
-        self.undo_btn = QPushButton('↶ Annulla')
+        self.undo_btn = QPushButton('↶ Annulla ultima modifica')
         self.undo_btn.clicked.connect(self.undo)
         top.addWidget(self.undo_btn)
         b = QPushButton('⟳  Ricarica')
@@ -3036,7 +3130,7 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self.check_calibre)
         self.timer.start(3000)
         self.insync_timer = QTimer(self)
-        self.insync_timer.timeout.connect(self.update_insync_button)
+        self.insync_timer.timeout.connect(self.poll_insync)
         self.insync_timer.start(15000)
         self.open_library(library_path)
 
@@ -3148,10 +3242,34 @@ class MainWindow(QMainWindow):
         self.update_undo_button()
 
     # -- Insync
-    def update_insync_button(self, state=None):
+    def poll_insync(self):
+        """Controllo periodico di Insync senza bloccare la finestra (QProcess)."""
+        if not insync_available() or getattr(self, '_insync_proc', None):
+            return
+        proc = QProcess(self)
+        self._insync_proc = proc
+
+        def done(*_):
+            out = bytes(proc.readAllStandardOutput()).decode('utf-8', 'replace')
+            m = re.search(r'Sync status:\s*(\S+)', out)
+            self._insync_proc = None
+            proc.deleteLater()
+            self.update_insync_button(m.group(1).upper() if m else None, query=False)
+
+        def timeout():
+            if self._insync_proc is proc:       # non risponde: lo lascio perdere
+                proc.kill()
+        proc.finished.connect(done)
+        proc.errorOccurred.connect(lambda err: done() if err ==
+                                   QProcess.ProcessError.FailedToStart else None)
+        QTimer.singleShot(8000, timeout)
+        proc.start('insync', ['status'])
+
+    def update_insync_button(self, state=None, query=True):
         if not insync_available():
             return
-        state = state or insync_state()
+        if state is None and query:
+            state = insync_state()
         self._insync_state = state
         if state == 'PAUSED':
             self.insync_btn.setText('▶ Riprendi Insync')
@@ -3229,6 +3347,8 @@ class MainWindow(QMainWindow):
                 'Senza, le ricerche vengono rallentate molto (anche minuti di attesa).\n\n'
                 'Il contatto viene mandato solo a Wikidata e Wikipedia insieme alle '
                 'ricerche, non è pubblico e resta salvato solo su questo computer.\n\n'
+                'Per trovare l\'autore giusto vengono inviati a Wikidata e Wikipedia il suo '
+                'nome e il titolo di un suo libro.\n\n'
                 'Indirizzo email (facoltativo, lascia vuoto per non indicarlo):')
         while True:
             value, ok = QInputDialog.getText(self, 'Contatto per Wikidata', text,
@@ -3398,11 +3518,13 @@ class MainWindow(QMainWindow):
     def confirm(self, text, details=None):
         """Chiede conferma; con details l'elenco completo va in «Mostra dettagli…»,
         che ha la barra di scorrimento (i testi lunghi non escono dallo schermo)."""
-        if not details:
-            return QMessageBox.question(self, 'Conferma', text) == QMessageBox.StandardButton.Yes
         box = QMessageBox(QMessageBox.Icon.Question, 'Conferma', text,
                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
-        box.setDetailedText(details)
+        box.button(QMessageBox.StandardButton.Yes).setText('Sì, procedi')
+        box.button(QMessageBox.StandardButton.No).setText('No')
+        box.setDefaultButton(QMessageBox.StandardButton.No)    # Invio non conferma per sbaglio
+        if details:
+            box.setDetailedText(details)
         return box.exec() == QMessageBox.StandardButton.Yes
 
     # -- scrittura, annullamento e registro
@@ -3465,7 +3587,7 @@ class MainWindow(QMainWindow):
             self.log(f'{desc}  ({n_libri(len(books))})')
         if error:
             done = (f'\n\nUna parte era già stata salvata ({n_libri(len(books))}): si può '
-                    'annullare con «↶ Annulla».' if books or sorts else '')
+                    'annullare con «↶ Annulla ultima modifica».' if books or sorts else '')
             QMessageBox.critical(self, 'Errore', f'Modifica non riuscita:\n{error}{done}\n\n'
                                  f'Backup del database: {dest}')
         elif books:
@@ -3587,6 +3709,8 @@ def main(argv):
     app.setApplicationName(APP_NAME)
     app.setDesktopFileName('gestore-calibre')
     app.setStyle('Fusion')
+    app._it_buttons = ItalianButtons(app)
+    app.installTranslator(app._it_buttons)
     app.setStyleSheet(STYLE)
     icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'icona.svg')
     if os.path.exists(icon_path):
