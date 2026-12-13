@@ -19,6 +19,8 @@ App desktop (Qt) per mettere ordine nei tag e negli autori di una libreria
   si può togliere o sostituire una nazione nei suoi libri.
 - **↶ Annulla ultima modifica**: ogni modifica si può annullare (fino alle ultime 30) e viene
   annotata nel registro.
+- **Informazioni**: «Strumenti ▸ Informazioni…» mostra la versione, la versione
+  di Calibre, dove sono salvati impostazioni e backup e il link alle nuove versioni.
 
 ## Sicurezza dei dati
 
@@ -74,8 +76,6 @@ Per usare una libreria diversa da quella aperta in Calibre:
 ```bash
 calibre-debug -e gestore_calibre.py -- --library /percorso/libreria
 ```
-- **Informazioni**: «Strumenti ▸ Informazioni…» mostra la versione, la versione
-  di Calibre, dove sono salvati impostazioni e backup e il link alle nuove versioni.
 
 ## Ricerca della nazionalità
 
