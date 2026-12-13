@@ -29,8 +29,9 @@ App desktop (Qt) per mettere ordine nei tag e negli autori di una libreria
   `~/.local/share/gestore-calibre` se l'app è installata), aggiornando la
   copia precedente: copia solo i file nuovi o cambiati. I file tolti o
   sostituiti non vengono cancellati: finiscono in `<libreria>.rimossi`
-  (ultime 3 volte). Se il database è danneggiato, mancano molti libri o molti
-  file sono spariti o cambiati, il backup si ferma e chiede conferma. La voce
+  (ultime 3 volte, al massimo un quarto dello spazio della libreria). Se il
+  database è danneggiato, mancano molti libri o i file dei libri elencati in
+  Calibre non ci sono più sul disco, il backup si ferma e chiede conferma. La voce
   «Strumenti ▸ Backup libreria adesso…» lo fa subito.
 - Se Calibre è aperto sulla stessa libreria, le modifiche sono bloccate.
 - Se la libreria è nella cartella di Insync, all'apertura l'app mette in pausa
