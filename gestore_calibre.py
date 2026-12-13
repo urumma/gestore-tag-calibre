@@ -181,11 +181,30 @@ WRITER_WORDS = ('scritt', 'romanz', 'giornalist', 'poet', 'saggist', 'autore',
 
 # ---------------------------------------------------------------- utilità
 
+# File JSON trovati illeggibili: messi da parte una volta sola, avviso mostrato dalla finestra
+_broken_json = {}            # percorso -> copia «.rovinato-…»
+_broken_json_lock = threading.Lock()
+broken_json_unreported = []
+
+
 def load_json(path, default):
     try:
         with open(path, encoding='utf-8') as f:
             return json.load(f)
+    except FileNotFoundError:
+        return default
     except (OSError, ValueError):
+        # file presente ma illeggibile: lo copio da parte prima che venga
+        # sovrascritto, così il contenuto si può ancora recuperare
+        with _broken_json_lock:
+            if path not in _broken_json and os.path.exists(path):
+                keep = f"{path}.rovinato-{datetime.now():%Y%m%d-%H%M%S}"
+                try:
+                    shutil.copy2(path, keep)
+                except OSError:
+                    keep = ''
+                _broken_json[path] = keep
+                broken_json_unreported.append((path, keep))
         return default
 
 
@@ -3113,7 +3132,25 @@ class MainWindow(QMainWindow):
                         'Vengono copiati solo i file nuovi o cambiati.' + last):
             self.start_library_backup()
 
+    def report_broken_json(self):
+        """Avvisa (dalla finestra, mai dai thread) dei file di impostazioni illeggibili."""
+        if not broken_json_unreported:
+            return
+        items = []
+        while broken_json_unreported:
+            path, keep = broken_json_unreported.pop(0)
+            items.append(f'• {os.path.basename(path)}' +
+                         (f'\n   copia conservata: {keep}' if keep else ''))
+            self.log(f'File illeggibile, ripartito da vuoto: {path} (copia: {keep or "non riuscita"})')
+        QMessageBox.warning(
+            self, 'File di impostazioni illeggibili',
+            'Questi file dell\'app non si potevano leggere (forse modificati a mano con '
+            'un errore) e sono ripartiti da vuoti:\n\n' + '\n'.join(items) +
+            '\n\nIl contenuto originale è nella copia indicata: si può recuperare '
+            'correggendola e rinominandola con il nome originale ad app chiusa.')
+
     def check_at_startup(self):
+        self.report_broken_json()
         self.pause_insync_at_startup()
         self.update_backup_button()
         if self.lib and library_backup_due(self.lib.path):
