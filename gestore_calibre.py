@@ -2379,6 +2379,7 @@ class AuthorCleanupTab(QWidget):
             self.props = [p for p in author_cleanup_proposals(authors)
                           if p['name'] not in self.ignored]
         self.table.setRowCount(len(self.props))
+        names = self.existing_names() if self.props else {}   # una volta sola
         for r, p in enumerate(self.props):
             chk = QTableWidgetItem()
             chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
@@ -2395,7 +2396,7 @@ class AuthorCleanupTab(QWidget):
             self.table.setItem(r, self.COL_TARGET,
                                text_item(edited.get(p['name'], p['target']), editable=True))
             self.table.setItem(r, self.COL_EFFECT, text_item(''))
-            self.update_effect(r)
+            self.update_effect(r, names)
         self._filling = False
         self.apply_filter()
 
@@ -2641,6 +2642,31 @@ def hidden_note(n):
     if n == 1:
         return '1 riga spuntata ma nascosta dal filtro o dalla ricerca non viene applicata.'
     return f'{n} righe spuntate ma nascoste dal filtro o dalla ricerca non vengono applicate.'
+
+
+def check_library_db(path):
+    """Controlla in sola lettura che metadata.db sia un database di Calibre."""
+    con = sqlite3.connect(f"file:{os.path.join(path, 'metadata.db')}?mode=ro", uri=True)
+    try:
+        con.execute('SELECT count(*) FROM books').fetchone()
+    except sqlite3.DatabaseError as e:
+        raise RuntimeError(f'metadata.db non è un database di Calibre leggibile ({e})')
+    finally:
+        con.close()
+
+
+def load_undo_file():
+    """{percorso reale della libreria: modifiche annullabili}. Legge anche il
+    formato vecchio, con una sola libreria."""
+    saved = load_json(UNDO_FILE, {})
+    if 'librerie' in saved:
+        return saved['librerie']
+    if saved.get('library'):
+        return {os.path.realpath(saved['library']): saved.get('records', [])}
+    return {}
+
+
+NO_LIBRARY_TEXT = 'Nessuna libreria aperta: usa Strumenti ▸ Cambia libreria…'
 
 
 def short_list(names, limit=10):
@@ -3023,20 +3049,43 @@ class MainWindow(QMainWindow):
     def open_library(self, path, remember=False):
         """Apre la libreria. Il percorso viene ricordato solo se scelto con
         «Cambia libreria…» (remember=True)."""
+        if not path or not os.path.exists(os.path.join(path, 'metadata.db')):
+            if self.lib:
+                if path:
+                    QMessageBox.warning(self, 'Libreria', f'In «{path}» non c\'è una libreria '
+                                        'Calibre (manca metadata.db).')
+                return              # resta aperta quella di prima
+            self.lib_label.setText(NO_LIBRARY_TEXT)
+            self.reload()
+            return
+        # Calibre non regge due librerie aperte insieme: chiudo la vecchia prima
+        previous = self.lib.path if self.lib else None
         if self.lib:
             self.lib.close()
             self.lib = None
-        if not path or not os.path.exists(os.path.join(path, 'metadata.db')):
-            self.lib_label.setText('Nessuna libreria aperta: scegli la cartella di Calibre.')
-            self.reload()
-            return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
+            check_library_db(path)          # un file rovinato farebbe chiudere Calibre di colpo
             self.lib = Library(path)
         except Exception as e:
-            QMessageBox.critical(self, 'Errore', f'Impossibile aprire la libreria:\n{e}')
-        finally:
+            back = None
+            if previous:
+                try:
+                    back = Library(previous)       # riapro quella di prima
+                except Exception:
+                    back = None
+            self.lib = back
             QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, 'Errore', f'Impossibile aprire la libreria:\n{path}\n\n{e}'
+                                 + ('\n\nResta aperta quella di prima.' if back else ''))
+            if not back:
+                self.lib_label.setText('Libreria non aperta (errore): usa '
+                                       'Strumenti ▸ Cambia libreria…')
+                self.lib_label.setToolTip(path)
+                self.undo_stack = []
+            self.reload()
+            return
+        QApplication.restoreOverrideCursor()
         if remember:
             cfg = load_json(CONFIG_FILE, {})
             cfg['library'] = path
@@ -3046,9 +3095,7 @@ class MainWindow(QMainWindow):
         self.other_label.setText(
             f'⚠  Stai lavorando su una libreria diversa da quella aperta in Calibre:\n{path}')
         self.other_box.setVisible(differs)
-        saved = load_json(UNDO_FILE, {})
-        same = saved.get('library') and os.path.realpath(saved['library']) == os.path.realpath(path)
-        self.undo_stack = saved.get('records', []) if same else []
+        self.undo_stack = load_undo_file().get(os.path.realpath(path), [])
         self.lib_label.setText(f'Libreria: {path}')
         self.lib_label.setToolTip(path)
         self.reload()
@@ -3366,8 +3413,11 @@ class MainWindow(QMainWindow):
             f.write(f"{datetime.now():%Y-%m-%d %H:%M}  {text}\n")
 
     def save_undo(self):
-        save_json(UNDO_FILE, {'library': self.lib.path if self.lib else '',
-                              'records': self.undo_stack[-MAX_UNDO:]})
+        if not self.lib:
+            return
+        allu = load_undo_file()
+        allu[os.path.realpath(self.lib.path)] = self.undo_stack[-MAX_UNDO:]
+        save_json(UNDO_FILE, {'librerie': allu})
 
     def write(self, action, desc='Modifica'):
         if self.read_only():
@@ -3379,15 +3429,21 @@ class MainWindow(QMainWindow):
                                  f'Modifica annullata: impossibile fare il backup.\n{e}')
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        error = None
         try:
             before = self.lib.snapshot()
-            action(self.lib)
-            after = self.lib.snapshot()
         except Exception as e:
             QApplication.restoreOverrideCursor()
-            QMessageBox.critical(self, 'Errore', f'Modifica non riuscita:\n{e}\n\n'
-                                 f'Backup del database: {dest}')
+            QMessageBox.critical(self, 'Errore', f'Modifica non fatta:\n{e}')
             return
+        try:
+            action(self.lib)
+        except Exception as e:
+            error = e                  # forse una parte è già stata scritta: la registro
+        try:
+            after = self.lib.snapshot()
+        except Exception:
+            after = before
         QApplication.restoreOverrideCursor()
         books = {}
         for field in ('tags', 'authors'):
@@ -3397,13 +3453,28 @@ class MainWindow(QMainWindow):
                     books.setdefault(str(bid), {})[field] = [list(old), list(new)]
         sorts = {n: [old, after['sorts'][n]] for n, old in before['sorts'].items()
                  if n in after['sorts'] and after['sorts'][n] != old}
+        # ordinamenti dei nomi spariti (rinominati o uniti): servono ad Annulla
+        lost_sorts = {n: old for n, old in before['sorts'].items() if n not in after['sorts']}
+        if error:
+            desc += ' (non completata)'
         if books or sorts:
             self.undo_stack.append({'desc': desc, 'time': f'{datetime.now():%d/%m %H:%M}',
-                                    'books': books, 'sorts': sorts})
+                                    'books': books, 'sorts': sorts, 'lost_sorts': lost_sorts})
             self.undo_stack = self.undo_stack[-MAX_UNDO:]
             self.save_undo()
-            self.log(f'{desc}  ({len(books)} libri)')
-        self.statusBar().showMessage(f'Salvato: {desc} — {len(books)} libri modificati', 8000)
+            self.log(f'{desc}  ({n_libri(len(books))})')
+        if error:
+            done = (f'\n\nUna parte era già stata salvata ({n_libri(len(books))}): si può '
+                    'annullare con «↶ Annulla».' if books or sorts else '')
+            QMessageBox.critical(self, 'Errore', f'Modifica non riuscita:\n{error}{done}\n\n'
+                                 f'Backup del database: {dest}')
+        elif books:
+            mod = 'modificato' if len(books) == 1 else 'modificati'
+            self.statusBar().showMessage(f'Salvato: {desc} — {n_libri(len(books))} {mod}', 8000)
+        elif sorts:
+            self.statusBar().showMessage(f'Salvato: {desc} — ordinamento aggiornato', 8000)
+        else:
+            self.statusBar().showMessage(f'{desc}: niente da cambiare', 8000)
         self.reload()
 
     def undo(self):
@@ -3445,6 +3516,10 @@ class MainWindow(QMainWindow):
             for name, (old, new) in rec.get('sorts', {}).items():
                 aid = cache.get_item_id('authors', name)
                 if aid is not None and cache.author_data((aid,)).get(aid, {}).get('sort') == new:
+                    fix[aid] = old
+            for name, old in rec.get('lost_sorts', {}).items():
+                aid = cache.get_item_id('authors', name)     # il nome è tornato con Annulla
+                if aid is not None and cache.author_data((aid,)).get(aid, {}).get('sort') != old:
                     fix[aid] = old
             if fix:
                 cache.set_sort_for_authors(fix)
@@ -3503,7 +3578,7 @@ class MainWindow(QMainWindow):
 
 def main(argv):
     path = None
-    if '--library' in argv:
+    if '--library' in argv[:-1]:
         path = argv[argv.index('--library') + 1]
     path = path or load_json(CONFIG_FILE, {}).get('library') or calibre_library_from_prefs()
     # Il primo argomento dà il nome WM_CLASS alla finestra: così la barra
