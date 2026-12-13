@@ -1053,9 +1053,10 @@ def clean_author_name(name, first_tokens=frozenset()):
                 sure = False
             else:
                 reasons.append('scritto «Cognome, Nome»')
-    stripped = new.strip(' ,;:_-').lstrip('.')
-    if not (stripped.split() and stripped.split()[-1].lower() in TITLE_ABBR):
-        stripped = stripped.rstrip('.').rstrip(' ,;:_-')       # ma «Jr.» tiene il punto
+    stripped = new.strip(' ,;:._-')
+    if new.endswith('.') and stripped.split() and \
+            (stripped.split()[-1] + '.').lower() in TITLE_ABBR:
+        stripped += '.'                                         # «Jr.» tiene il punto
     if stripped != new:
         new = stripped
         reasons.append('punteggiatura ai bordi')
