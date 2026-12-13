@@ -1008,6 +1008,8 @@ vincent walter wallace warren wayne wells
 '''.split())
 SKIP_AUTHORS = {'autori vari', 'aa vv', 'aavv', 'unknown', 'sconosciuto', 'anonimo',
                 'various', 'vari'}
+# Dopo la virgola non sono un nome proprio: «Kurt Vonnegut, Jr.» resta così
+NAME_SUFFIXES = {'jr', 'sr', 'junior', 'senior', 'fils', 'pere', 'ii', 'iii', 'iv'}
 TITLE_ABBR = {'jr.', 'sr.', 'st.', 'dr.', 'mr.', 'mrs.', 'ms.', 'prof.', 'sir.'}
 
 
@@ -1039,10 +1041,21 @@ def clean_author_name(name, first_tokens=frozenset()):
         reasons.append('spazi in più')
     if new.count(',') == 1:
         a, b = (x.strip() for x in new.split(','))
-        if a and b:
-            new = f'{b} {a}'
-            reasons.append('scritto «Cognome, Nome»')
-    stripped = new.strip(' ,;:._-')
+        if a and b and plain(b).rstrip('.') not in NAME_SUFFIXES:
+            bw = b.split()
+            if len(bw) > 1 and plain(bw[-1]).rstrip('.') in NAME_SUFFIXES:
+                new = f'{" ".join(bw[:-1])} {a} {bw[-1]}'   # «Vonnegut, Kurt Jr.»
+            else:
+                new = f'{b} {a}'
+            if len(a.split()) > 1 and len(b.split()) > 1:
+                # «Stephen King, Peter Straub»: forse due autori, da controllare
+                reasons.append('forse «Cognome, Nome» (o forse due autori)')
+                sure = False
+            else:
+                reasons.append('scritto «Cognome, Nome»')
+    stripped = new.strip(' ,;:_-').lstrip('.')
+    if not (stripped.split() and stripped.split()[-1].lower() in TITLE_ABBR):
+        stripped = stripped.rstrip('.').rstrip(' ,;:_-')       # ma «Jr.» tiene il punto
     if stripped != new:
         new = stripped
         reasons.append('punteggiatura ai bordi')
@@ -1262,6 +1275,7 @@ class TranslateTagsDialog(QDialog):
         self.tags = tags
         self.existing = {n.lower(): n for n, _ in tags.values()}
         self.props = english_tag_proposals(tags)
+        self.generic = {r for r, p in enumerate(self.props) if p['sure'] and p['target'] == ''}
         self._filling = True
         lay = QVBoxLayout(self)
         intro = QLabel(
@@ -1314,8 +1328,10 @@ class TranslateTagsDialog(QDialog):
         name = self.table.item(r, self.COL_NAME).text()
         tgt = self.table.item(r, self.COL_TARGET).text().strip()
         other = self.existing.get(tgt.lower())
-        if not tgt:
+        if not tgt and r in self.generic:
             txt = 'elimina il tag dai libri (tag generico)'
+        elif not tgt:
+            txt = 'scrivi la traduzione (se resta vuota e spunti la riga, il tag viene eliminato)'
         elif tgt == name:
             txt = 'nessuna modifica'
         elif other and other != name:
@@ -1332,7 +1348,8 @@ class TranslateTagsDialog(QDialog):
             return
         self._filling = True
         self.update_effect(item.row())
-        self.table.item(item.row(), self.COL_CHECK).setCheckState(Qt.CheckState.Checked)
+        if item.text().strip():      # scrivere una traduzione spunta la riga; cancellarla no
+            self.table.item(item.row(), self.COL_CHECK).setCheckState(Qt.CheckState.Checked)
         self._filling = False
 
     def result_plan(self):
@@ -1535,7 +1552,9 @@ class ItemsTab(QWidget):
         self.count_label.setText(f'{shown} di {len(self.data)}')
 
     def selected_ids(self):
-        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        # solo le righe visibili: quelle nascoste dalla ricerca non contano
+        rows = sorted({i.row() for i in self.table.selectedIndexes()
+                       if not self.table.isRowHidden(i.row())})
         return [self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) for r in rows]
 
     def show_books(self):
@@ -1607,8 +1626,9 @@ class ItemsTab(QWidget):
         if not ids:
             QMessageBox.information(self, 'Elimina', 'Non ci sono tag inutilizzati.')
             return
-        names = ', '.join(sorted(self.data[i][0] for i in ids))
-        if self.win.confirm(f'Eliminare {len(ids)} tag non usati da nessun libro?\n\n{names}'):
+        names = sorted(self.data[i][0] for i in ids)
+        if self.win.confirm(f'Eliminare {len(ids)} tag non usati da nessun libro?\n\n'
+                            f'{short_list(names)}', details='\n'.join(names)):
             self.win.write(lambda lib: lib.remove_tags(ids),
                            f'Tag: eliminati {len(ids)} tag inutilizzati')
 
@@ -1656,9 +1676,14 @@ class ItemsTab(QWidget):
         if not renames and not deletes:
             return
         books = self.affected_books(list(renames) + deletes)
+        lines = [f'{self.data[i][0]} → {t}' for i, t in renames.items()]
+        gone = sorted(self.data[i][0] for i in deletes)
+        lines += [f'{n} → (eliminato)' for n in gone]
         if not self.win.confirm(f'Tradurre {len(renames)} tag'
                                 + (f' ed eliminarne {len(deletes)}' if deletes else '')
-                                + f'?\nLibri modificati: {books}'):
+                                + f'?\nLibri modificati: {books}'
+                                + (f'\n\nDa eliminare: {short_list(gone)}' if gone else ''),
+                                details='\n'.join(lines)):
             return
 
         def action(lib):
@@ -1716,7 +1741,10 @@ class NationalityTab(QWidget):
         self.win = win
         self.cache = load_json(WIKIDATA_CACHE, {})
         self.manual = load_json(MANUAL_FILE, {})
-        self.user_checked = set()   # autori spuntati dall'utente (nessuno all'avvio)
+        # spunte dell'utente per (modalità, autore): una spunta data per «aggiungere»
+        # non deve valere in «Uniforma», dove toglie le altre nazioni
+        self.user_checked = set()
+        self.shared_books = set()     # libri con più autori (da compute_stats)
         self.worker = None
         self.rows = {}    # author_id -> riga
         self.stats = {}   # author_id -> dati sui libri
@@ -1801,21 +1829,28 @@ class NationalityTab(QWidget):
         lib = self.win.lib
         ids = lib.cache.all_book_ids()
         all_tags = lib.cache.all_field_for('tags', ids)
+        all_authors = lib.cache.all_field_for('authors', ids)
+        self.shared_books = {b for b in ids if len(all_authors.get(b) or ()) > 1}
         stats = {}
         for aid, (name, cnt) in lib.items('authors').items():
             if cnt == 0:
                 continue
             books = lib.books_for('authors', aid)
-            by_country, missing = {}, 0
+            by_country, own_country, missing = {}, {}, 0
             for b in books:
                 ctags = [t for t in (all_tags.get(b) or ()) if t in COUNTRIES]
                 if not ctags:
                     missing += 1
                 for t in ctags:
                     by_country[t] = by_country.get(t, 0) + 1
+                    if b not in self.shared_books:   # solo i libri scritti da lui/lei
+                        own_country[t] = own_country.get(t, 0) + 1
             stats[aid] = {'name': name, 'books': books, 'by_country': by_country,
-                          'missing': missing}
+                          'own_country': own_country, 'missing': missing}
         return stats
+
+    def tick_key(self, name):
+        return (self.mode.currentIndex(), name)
 
     def mode_includes(self, st):
         m = self.mode.currentIndex()
@@ -1823,8 +1858,8 @@ class NationalityTab(QWidget):
             return not st['by_country']
         if m == 1:
             return bool(st['by_country']) and st['missing'] > 0
-        if m == 2:
-            return len(st['by_country']) > 1
+        if m == 2:   # le nazioni dei coautori non contano come «nazioni diverse»
+            return len(st['own_country']) > 1
         return True
 
     def reload(self):
@@ -1917,7 +1952,7 @@ class NationalityTab(QWidget):
         if r is None:
             return
         prop, src, qid, others, _check, state = self.proposal(aid)
-        check = self.stats[aid]['name'] in self.user_checked
+        check = self.tick_key(self.stats[aid]['name']) in self.user_checked
         self.table.item(r, self.COL_PROP).setText(prop)
         it = self.table.item(r, self.COL_SOURCE)
         it.setText(src)
@@ -1936,19 +1971,19 @@ class NationalityTab(QWidget):
         name = self.stats[aid]['name']
         if item.column() == self.COL_CHECK:
             if item.checkState() == Qt.CheckState.Checked:
-                self.user_checked.add(name)
+                self.user_checked.add(self.tick_key(name))
             else:
-                self.user_checked.discard(name)
+                self.user_checked.discard(self.tick_key(name))
             return
         if item.column() != self.COL_PROP:
             return
         text = item.text().strip()
         if text:
             self.manual[name] = text
-            self.user_checked.add(name)   # scegliere una nazione a mano la spunta
+            self.user_checked.add(self.tick_key(name))   # la scelta a mano la spunta (solo qui)
         else:
             self.manual.pop(name, None)
-            self.user_checked.discard(name)
+            self.user_checked.discard(self.tick_key(name))
         save_json(MANUAL_FILE, self.manual)
         self._filling = True
         self.fill_row(aid)
@@ -2058,16 +2093,26 @@ class NationalityTab(QWidget):
         """Toglie (new=None) o sostituisce un tag di nazione nei libri di un autore."""
         lib = self.win.lib
         name = self.stats[aid]['name']
-        changes = {}
+        changes, shared = {}, 0
         for b in self.stats[aid]['books']:
             tags = lib.tags_of(b)
             if country not in tags:
+                continue
+            if b in self.shared_books:
+                # libro con più autori: «country» può essere la nazione di un coautore
+                shared += 1
+                if new and new not in tags:
+                    changes[b] = tags + (new,)
                 continue
             out = [t for t in tags if t != country]
             if new and new not in out:
                 out.append(new)
             changes[b] = tuple(out)
         if not changes:
+            if shared:
+                QMessageBox.information(
+                    self, 'Nazionalità', f'«{country}» compare solo in libri scritti con altri '
+                    f'autori: potrebbe essere la nazione di un coautore, quindi non la tolgo.')
             return
         n = n_libri(len(changes))
         if new:
@@ -2082,6 +2127,9 @@ class NationalityTab(QWidget):
                 q += ('\n\n1 libro resterà senza nazione.' if left == 1
                       else f'\n\n{left} libri resteranno senza nazione.')
             desc = f'Nazionalità: tolto «{country}» da {n} di {name}'
+        if shared:
+            q += (f'\n\nNei libri scritti con altri autori ({shared}) «{country}» resta, '
+                  'perché potrebbe essere la nazione di un coautore.')
         if self.win.confirm(q):
             self.win.write(lambda lib: lib.set_tags(changes), desc)
 
@@ -2158,14 +2206,18 @@ class NationalityTab(QWidget):
         lib = self.win.lib
         uniform = self.mode.currentIndex() == 2
         original, chosen = {}, {}   # libro -> tag originali / nazioni scelte
-        authors, unknown = 0, set()
+        authors, unknown, hidden, applied = 0, set(), 0, []
         for aid, r in self.rows.items():
             if self.table.item(r, self.COL_CHECK).checkState() != Qt.CheckState.Checked:
+                continue
+            if self.table.isRowHidden(r):
+                hidden += 1          # nascosta da filtro o ricerca: non la applico
                 continue
             tag = self.table.item(r, self.COL_PROP).text().strip()
             if not tag:
                 continue
             authors += 1
+            applied.append((self.stats[aid]['name'], tag))
             if tag not in COUNTRIES:
                 unknown.add(tag)
             for b in self.stats[aid]['books']:
@@ -2176,10 +2228,14 @@ class NationalityTab(QWidget):
                 if tag not in chosen[b]:
                     chosen[b].append(tag)
         changes = {}
-        removed = 0
+        removed = shared = 0
         for b, tags in chosen.items():
             orig = original[b]
-            if uniform:
+            if uniform and b in self.shared_books:
+                # libro con più autori: aggiungo la nazione ma lascio quelle dei coautori
+                keep = [t for t in orig if t not in tags]
+                shared += any(t in COUNTRIES and t not in tags for t in orig)
+            elif uniform:
                 keep = [t for t in orig if t not in COUNTRIES and t not in tags]
                 removed += sum(1 for t in orig if t in COUNTRIES and t not in tags)
             else:
@@ -2192,17 +2248,23 @@ class NationalityTab(QWidget):
             QMessageBox.information(self, 'Applica', 'Nessun libro da modificare: controlla '
                                     'di aver spuntato righe con una nazione.')
             return
-        msg = f'Autori: {authors}\nLibri che verranno modificati: {len(changes)}'
+        lines = [f'{n} → {t}' for n, t in applied]
+        msg = (f'Autori: {authors} ({short_list(lines)})\n'
+               f'Libri che verranno modificati: {len(changes)}')
         if uniform:
             msg += f'\nTag di nazione diversi che verranno tolti: {removed}'
+            if shared:
+                msg += (f'\nLibri con più autori: {shared}, lasciate anche le nazioni '
+                        'dei coautori')
+        if hidden:
+            msg += '\n\n' + hidden_note(hidden)
         if unknown:
             msg += ('\n\nAttenzione, questi nomi non sono nell\'elenco delle nazioni: '
                     + ', '.join(sorted(unknown)))
         title = 'Uniformare la nazione?' if uniform else 'Aggiungere il tag di nazione?'
-        if self.win.confirm(f'{title}\n\n{msg}'):
-            for aid, r in self.rows.items():
-                if self.table.item(r, self.COL_CHECK).checkState() == Qt.CheckState.Checked:
-                    self.user_checked.discard(self.stats[aid]['name'])
+        if self.win.confirm(f'{title}\n\n{msg}', details='\n'.join(lines)):
+            for name, _ in applied:      # tolgo la spunta solo alle righe applicate
+                self.user_checked.discard(self.tick_key(name))
             verb = 'uniformata' if uniform else 'aggiunta'
             self.win.write(lambda lib: lib.set_tags(changes),
                            f'Nazionalità {verb} per {authors} autori')
@@ -2384,7 +2446,8 @@ class AuthorCleanupTab(QWidget):
                 self.table.item(r, self.COL_CHECK).setCheckState(st)
 
     def ignore_selected(self):
-        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        rows = sorted({i.row() for i in self.table.selectedIndexes()
+                       if not self.table.isRowHidden(i.row())})
         if not rows:
             QMessageBox.information(self, 'Ignora', 'Seleziona una o più righe.')
             return
@@ -2401,10 +2464,13 @@ class AuthorCleanupTab(QWidget):
             self.reload()
 
     def apply(self):
-        mapping, merges = {}, 0
+        mapping, merges, hidden, lines = {}, 0, 0, []
         names = self.existing_names()
         for r in range(self.table.rowCount()):
             if self.table.item(r, self.COL_CHECK).checkState() != Qt.CheckState.Checked:
+                continue
+            if self.table.isRowHidden(r):
+                hidden += 1          # spuntata ma nascosta da filtro o ricerca: non la applico
                 continue
             aid = self.table.item(r, self.COL_NAME).data(Qt.ItemDataRole.UserRole)
             cur = self.table.item(r, self.COL_NAME).text()
@@ -2412,17 +2478,22 @@ class AuthorCleanupTab(QWidget):
             if not tgt or tgt == cur:
                 continue
             mapping[aid] = tgt
+            lines.append(f'{cur} → {tgt}')
             other = names.get(tgt.lower())
             if other and other != cur:
                 merges += 1
         if not mapping:
-            QMessageBox.information(self, 'Applica', 'Nessuna correzione spuntata.')
+            QMessageBox.information(self, 'Applica', 'Nessuna correzione spuntata tra le righe '
+                                    'visibili.' + (f' ({hidden} spuntate sono nascoste dal '
+                                                   'filtro o dalla ricerca.)' if hidden else ''))
             return
         books = sum(len(self.win.lib.books_for('authors', a)) for a in mapping)
+        note = '\n\n' + hidden_note(hidden) if hidden else ''
         if self.win.confirm(f'Applicare {len(mapping)} correzioni ai nomi degli autori?\n\n'
+                            f'{short_list(lines)}\n\n'
                             f'Rinomine: {len(mapping) - merges}\nUnioni con autori esistenti: '
-                            f'{merges}\nLibri interessati: {books}\n\n'
-                            'Si può annullare con «Annulla ultima modifica».'):
+                            f'{merges}\nLibri interessati: {books}{note}\n\n'
+                            'Si può annullare con «↶ Annulla».', details='\n'.join(lines)):
             self.win.write(lambda lib: lib.rename('authors', mapping),
                            f'Pulizia autori: {len(mapping)} nomi corretti')
 
@@ -2563,6 +2634,21 @@ def polish_tables(root):
         t.setWordWrap(False)
     for w in root.findChildren(QListWidget):
         w.setAlternatingRowColors(False)
+
+
+def hidden_note(n):
+    if n == 1:
+        return '1 riga spuntata ma nascosta dal filtro o dalla ricerca non viene applicata.'
+    return f'{n} righe spuntate ma nascoste dal filtro o dalla ricerca non vengono applicate.'
+
+
+def short_list(names, limit=10):
+    """«a, b, c… e altri N»: i primi nomi di un elenco, per i messaggi di conferma."""
+    names = list(names)
+    text = ', '.join(names[:limit])
+    if len(names) > limit:
+        text += f'… e altri {len(names) - limit}'
+    return text
 
 
 def n_libri(n):
@@ -3261,8 +3347,15 @@ class MainWindow(QMainWindow):
             return True
         return self.lib is None
 
-    def confirm(self, text):
-        return QMessageBox.question(self, 'Conferma', text) == QMessageBox.StandardButton.Yes
+    def confirm(self, text, details=None):
+        """Chiede conferma; con details l'elenco completo va in «Mostra dettagli…»,
+        che ha la barra di scorrimento (i testi lunghi non escono dallo schermo)."""
+        if not details:
+            return QMessageBox.question(self, 'Conferma', text) == QMessageBox.StandardButton.Yes
+        box = QMessageBox(QMessageBox.Icon.Question, 'Conferma', text,
+                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        box.setDetailedText(details)
+        return box.exec() == QMessageBox.StandardButton.Yes
 
     # -- scrittura, annullamento e registro
 
