@@ -43,7 +43,7 @@ from qt.core import (
 )
 
 APP_NAME = 'Gestore Tag e Autori Calibre'
-APP_VERSION = '1.2.5'          # la legge anche packaging/build-deb.sh
+APP_VERSION = '1.2.6'          # la legge anche packaging/build-deb.sh
 APP_URL = 'https://github.com/urumma/gestore-tag-calibre'
 CONFIG_DIR = os.path.expanduser('~/.config/gestore-calibre')
 DATA_DIR = os.path.expanduser('~/.local/share/gestore-calibre')

@@ -55,7 +55,7 @@ packaging/build-deb.sh
 e si installa con:
 
 ```bash
-sudo apt install ./dist/gestore-calibre_1.2.5_all.deb
+sudo apt install ./dist/gestore-calibre_1.2.6_all.deb
 ```
 
 L'app compare nel menu Ufficio e si avvia anche con il comando
