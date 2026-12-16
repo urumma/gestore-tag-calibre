@@ -3065,7 +3065,7 @@ class EditBookDialog(QDialog):
 
 class BooksTab(QWidget):
     """Biblioteca: elenco dei libri con copertina e scheda, modifica dei dati, tag."""
-    COL_TITLE, COL_AUTHORS, COL_SERIES, COL_TAGS = range(4)
+    COL_TITLE, COL_AUTHORS, COL_SERIES = range(3)
     SHOW = ['Tutti i libri', 'Libri senza tag', 'Libri senza tag di nazione',
             'Libri con un solo tag']
 
@@ -3105,17 +3105,16 @@ class BooksTab(QWidget):
 
         split = QSplitter()
         self.table = QTableWidget()
-        self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(['Titolo', 'Autori', 'Serie', 'Tag'])
+        self.table.setColumnCount(3)
+        self.table.setHorizontalHeaderLabels(['Titolo', 'Autori', 'Serie'])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         h = self.table.horizontalHeader()
-        h.setSectionResizeMode(self.COL_TAGS, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(self.COL_TITLE, 300)
-        self.table.setColumnWidth(self.COL_AUTHORS, 180)
-        self.table.setColumnWidth(self.COL_SERIES, 150)
+        h.setSectionResizeMode(self.COL_SERIES, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(self.COL_TITLE, 340)
+        self.table.setColumnWidth(self.COL_AUTHORS, 200)
         self.table.itemSelectionChanged.connect(self.show_selection)
         self.table.itemDoubleClicked.connect(lambda _: self.edit_book())
         split.addWidget(self.table)
@@ -3152,6 +3151,9 @@ class BooksTab(QWidget):
         rl.addWidget(self.sel_label)
         self.sel_tags = QListWidget()
         rl.addWidget(self.sel_tags, 1)
+        # l'elenco qui sotto serve solo con più libri: con uno, i tag sono nella scheda
+        self.sel_label.setVisible(False)
+        self.sel_tags.setVisible(False)
         split.addWidget(right)
         split.setSizes([800, 420])
         lay.addWidget(split, 1)
@@ -3221,9 +3223,6 @@ class BooksTab(QWidget):
             ser, idx = self.series[b]
             t.setItem(r, self.COL_SERIES, SortItem(series_label(ser, idx),
                                                    (not ser, ser.lower(), idx or 0)))
-            tags_it = text_item(', '.join(sorted(tg, key=str.lower)))
-            tags_it.setToolTip('\n'.join(sorted(tg, key=str.lower)))
-            t.setItem(r, self.COL_TAGS, tags_it)
         if first:
             t.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         t.setSortingEnabled(True)
@@ -3313,9 +3312,10 @@ class BooksTab(QWidget):
         counts = self.tag_counts(ids)
         for t, c in sorted(counts.items(), key=lambda x: (-x[1], x[0].lower())):
             self.sel_tags.addItem(f'{t}   ·   {c} di {len(ids)}')
-        self.sel_label.setText(('Tag del libro selezionato' if len(ids) == 1 else
-                                f'Tag dei {len(ids)} libri selezionati') if ids
-                               else 'Seleziona uno o più libri (Ctrl o Maiusc + clic)')
+        self.sel_label.setText(f'Tag dei {len(ids)} libri selezionati')
+        self.card.setVisible(len(ids) <= 1)     # con più libri l'elenco dei tag prende il posto
+        self.sel_label.setVisible(len(ids) > 1)
+        self.sel_tags.setVisible(len(ids) > 1)
         self.count_label.setText(self.count_label.text().split('  •  ')[0]
                                  + f'  •  selezionati: {len(ids)}')
 
@@ -3325,11 +3325,12 @@ class BooksTab(QWidget):
         lib = self.win.lib
         self.card_book = book_id
         self._cover_bytes = None
+        self.cover.setVisible(book_id is not None and lib is not None)
         if book_id is None or not lib:
             self.cover.clear()
             self.cover.setText('')
             self.info.setText('<p style="color:#6a7685">' + (
-                f'{n_selected} libri selezionati: i loro tag sono qui sotto.' if n_selected
+                f'{n_selected} libri selezionati: i loro tag sono qui sotto.' if n_selected > 1
                 else 'Seleziona un libro per vedere copertina, dati e trama.<br><br>'
                      'Doppio clic su un libro per modificarne i dati.') + '</p>')
             self.blurb.clear()
@@ -3360,6 +3361,11 @@ class BooksTab(QWidget):
             facts.append(('Lingua', ', '.join(LANG_NAMES.get(x, x) for x in d['languages'])))
         rows += [f'<p style="margin:0; color:#5d6978">{k}: <span style="color:#26323f">'
                  f'{escape(v)}</span></p>' for k, v in facts]
+        tags = sorted(d['tags'], key=str.lower)
+        rows.append('<p style="margin:8px 0 0 0; line-height:150%">' + (
+            ' '.join(f'<span style="background:#e7ebef; color:#26323f">&nbsp;{escape(t)}&nbsp;</span>'
+                     for t in tags) if tags else
+            '<span style="color:#8a96a4">Nessun tag</span>') + '</p>')
         self.info.setText(''.join(rows))
         self.blurb.setHtml(d['comments'] or '<p style="color:#6a7685">Nessuna trama.</p>')
         self.blurb.setVisible(True)

@@ -8,9 +8,9 @@ installato: l'app usa il suo codice per leggere e scrivere la libreria.
 ## Funzioni
 
 - **Biblioteca**: elenco dei libri (ultimi aggiunti in alto) con titolo,
-  autori, serie e tag; ricerca su titolo, autori, serie e tag; filtri (senza
+  autori e serie; ricerca su titolo, autori, serie e tag; filtri (senza
   tag, senza nazione, con un tag scelto). A destra la scheda del libro
-  selezionato con copertina (doppio clic per vederla grande), dati e trama.
+  selezionato con copertina (doppio clic per vederla grande), dati, tag e trama.
   «Modifica libro…» (o doppio clic) cambia titolo, autori, serie e numero, tag,
   editore, data, lingua e trama. Aggiunta e rimozione di un tag su più libri.
 - **Tag**: ricerca, numero di libri per tag, rinomina, unione, eliminazione
