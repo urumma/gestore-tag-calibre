@@ -2956,7 +2956,7 @@ class EditBookDialog(QDialog):
         srow.addWidget(self.series, 1)
         srow.addWidget(QLabel('numero'))
         self.index = QDoubleSpinBox()
-        self.index.setDecimals(1)
+        self.index.setDecimals(2)
         self.index.setRange(0, 9999)
         self.index.setValue(float(d['series_index'] or 1))
         srow.addWidget(self.index)
@@ -2976,6 +2976,7 @@ class EditBookDialog(QDialog):
         self.date = QDateEdit()
         self.date.setDisplayFormat('dd/MM/yyyy')
         self.date.setCalendarPopup(True)
+        self.date.setMinimumDate(QDate(102, 1, 1))
         self.no_date = QCheckBox('sconosciuta')
         if date_known(d['pubdate']):
             self.date.setDate(QDate(*local_date(d['pubdate'])))
@@ -3002,6 +3003,7 @@ class EditBookDialog(QDialog):
         self.blurb.setToolTip('Una riga vuota separa i paragrafi. Se la modifichi, grassetti '
                               'e corsivi della trama originale si perdono.')
         lay.addWidget(self.blurb, 1)
+        self.initial = self.widget_state()
         bb = QDialogButtonBox()
         ok = bb.addButton('Salva', QDialogButtonBox.ButtonRole.AcceptRole)
         ok.setObjectName('primary')
@@ -3010,47 +3012,53 @@ class EditBookDialog(QDialog):
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
+    def widget_state(self):
+        """Cosa mostra la finestra ora: si salva solo ciò che è cambiato rispetto
+        all'apertura, così arrotondamenti e spazi dei dati originali non contano."""
+        q = self.date.date()
+        return {'title': self.title.text(), 'authors': self.authors.text(),
+                'series': self.series.currentText(), 'series_index': self.index.value(),
+                'tags': self.tags.text(), 'publisher': self.publisher.currentText(),
+                'pubdate': None if self.no_date.isChecked() else (q.year(), q.month(), q.day()),
+                'languages': self.lang.currentData(), 'comments': self.blurb.toPlainText()}
+
     def accept(self):
-        d, ch = self.orig, {}
-        title = ' '.join(self.title.text().split())
-        authors = tuple(a for a in (' '.join(x.split()) for x in
-                                    self.authors.text().split('&')) if a)
+        now, ch = self.widget_state(), {}
+        changed = {f for f in now if now[f] != self.initial[f]}
+        clean = lambda x: ' '.join(x.split())
+        title = clean(now['title'])
+        authors = tuple(a for a in (clean(x) for x in now['authors'].split('&')) if a)
         if not title or not authors:
             QMessageBox.warning(self, 'Modifica libro', 'Servono il titolo e almeno un autore.')
             return
-        if title != d['title']:
+        if 'title' in changed and title != self.orig['title']:
             ch['title'] = title
-        if authors != d['authors']:
+        if 'authors' in changed and authors != self.orig['authors']:
             ch['authors'] = authors
-        series = ' '.join(self.series.currentText().split())
-        if series != d['series']:
+        series = clean(now['series'])
+        if 'series' in changed and series != self.orig['series']:
             ch['series'] = series or None
-        if series and float(self.index.value()) != float(d['series_index'] or 1):
-            ch['series_index'] = float(self.index.value())
-        seen, tags = set(), []
-        for t in (' '.join(x.split()) for x in self.tags.text().split(',')):
-            if t and t.lower() not in seen:
-                seen.add(t.lower())
-                tags.append(t)
-        if set(tags) != set(d['tags']):
-            ch['tags'] = tuple(tags)
-        pub = ' '.join(self.publisher.currentText().split())
-        if pub != d['publisher']:
-            ch['publisher'] = pub or None
-        if self.no_date.isChecked():
-            if date_known(d['pubdate']):
-                ch['pubdate'] = None
-        else:
-            q = self.date.date()
-            old = d['pubdate']
-            if not date_known(old) or local_date(old) != (q.year(), q.month(), q.day()):
-                ch['pubdate'] = make_date(q.year(), q.month(), q.day())
-        code = self.lang.currentData()
-        if (code or None) != (d['languages'][0] if d['languages'] else None):
+        if series and 'series_index' in changed:
+            ch['series_index'] = float(now['series_index'])
+        if 'tags' in changed:
+            seen, tags = set(), []
+            for t in (clean(x) for x in now['tags'].split(',')):
+                if t and t.lower() not in seen:
+                    seen.add(t.lower())
+                    tags.append(t)
+            if set(tags) != set(self.orig['tags']):
+                ch['tags'] = tuple(tags)
+        if 'publisher' in changed:
+            pub = clean(now['publisher'])
+            if pub != self.orig['publisher']:
+                ch['publisher'] = pub or None
+        if 'pubdate' in changed:
+            ch['pubdate'] = make_date(*now['pubdate']) if now['pubdate'] else None
+        if 'languages' in changed:
+            code = now['languages']
             ch['languages'] = (code,) if code else ()
-        text = self.blurb.toPlainText().strip()
-        if text != self.orig_text:
-            ch['comments'] = text_to_comments(text)
+        if 'comments' in changed and now['comments'].strip() != self.orig_text:
+            ch['comments'] = text_to_comments(now['comments'])
         self.changes = ch
         super().accept()
 
