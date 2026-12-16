@@ -2926,6 +2926,56 @@ def text_to_comments(text):
     return ''.join('<p>' + escape(p).replace('\n', '<br>') + '</p>' for p in paras) or None
 
 
+_ROMAN = re.compile(r'^(?=[MDCLXVI]+$)M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$', re.I)
+
+
+_NOT_ROMAN = {'DI', 'MI', 'CI', 'VI', 'LI', 'DC', 'MIX', 'DIV', 'MID', 'LID', 'DIM', 'VIC', 'MIC',
+              'CIVIL', 'VIVI', 'MILD', 'DID', 'MILL', 'MIMI', 'CIV'}
+
+
+def _is_roman(w):
+    """Numero romano solo se già scritto in maiuscolo e non è una parola comune (DI, CI…)."""
+    return len(w) > 1 and w.isupper() and w not in _NOT_ROMAN and bool(_ROMAN.match(w))
+
+
+def title_case(text):
+    """Iniziali Maiuscole: anche dopo apostrofo e trattino (L'Ultima, Jean-Paul);
+    i numeri romani restano tutti maiuscoli (Parte II)."""
+    def word(m):
+        w = m.group(0)
+        if _is_roman(w):
+            return w
+        return w[:1].upper() + w[1:].lower()
+    return re.sub(r"[^\W\d_]+", word, text)
+
+
+def sentence_case(text):
+    """Solo la prima lettera maiuscola (e i numeri romani)."""
+    low = re.sub(r"[^\W\d_]+", lambda m: m.group(0) if _is_roman(m.group(0))
+                 else m.group(0).lower(), text)
+    return re.sub(r"[^\W\d_]", lambda m: m.group(0).upper(), low, count=1)
+
+
+CASE_CHANGES = (('TUTTO MAIUSCOLO', str.upper), ('Iniziali Maiuscole', title_case),
+                ('Solo la prima maiuscola', sentence_case), ('tutto minuscolo', str.lower))
+
+
+def add_case_menu(edit):
+    """Tasto destro su un campo di testo: voci per cambiare maiuscole e minuscole."""
+    def show(pos):
+        menu = edit.createStandardContextMenu()
+        first = menu.actions()[0] if menu.actions() else None
+        for label, fn in CASE_CHANGES:
+            act = QAction(label, menu)
+            act.setEnabled(bool(edit.text().strip()) and not edit.isReadOnly())
+            act.triggered.connect(lambda _=False, f=fn: edit.setText(f(edit.text())))
+            menu.insertAction(first, act)
+        menu.insertSeparator(first)
+        menu.exec(edit.mapToGlobal(pos))
+    edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+    edit.customContextMenuRequested.connect(show)
+
+
 class EditBookDialog(QDialog):
     """Modifica dei dati di un libro. Alla fine self.changes ha solo i campi cambiati."""
 
@@ -3003,6 +3053,10 @@ class EditBookDialog(QDialog):
         self.blurb.setToolTip('Una riga vuota separa i paragrafi. Se la modifichi, grassetti '
                               'e corsivi della trama originale si perdono.')
         lay.addWidget(self.blurb, 1)
+        for e in (self.title, self.authors, self.series.lineEdit(), self.publisher.lineEdit()):
+            add_case_menu(e)
+            e.setToolTip((e.toolTip() + '\n' if e.toolTip() else '') +
+                         'Tasto destro per maiuscole e minuscole')
         self.initial = self.widget_state()
         bb = QDialogButtonBox()
         ok = bb.addButton('Salva', QDialogButtonBox.ButtonRole.AcceptRole)

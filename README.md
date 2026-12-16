@@ -12,7 +12,9 @@ installato: l'app usa il suo codice per leggere e scrivere la libreria.
   tag, senza nazione, con un tag scelto). A destra la scheda del libro
   selezionato con copertina (doppio clic per vederla grande), dati, tag e trama.
   «Modifica libro…» (o doppio clic) cambia titolo, autori, serie e numero, tag,
-  editore, data, lingua e trama. Aggiunta e rimozione di un tag su più libri.
+  editore, data, lingua e trama; con il tasto destro su titolo, autori, serie
+  ed editore si cambiano maiuscole e minuscole. Aggiunta e rimozione di un tag
+  su più libri.
 - **Tag**: ricerca, numero di libri per tag, rinomina, unione, eliminazione
   (anche dei tag inutilizzati), ricerca di nomi simili, traduzione dei tag
   in inglese (con un dizionario dei tag più comuni, anche quelli di Google Books).
