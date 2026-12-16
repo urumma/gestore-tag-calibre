@@ -1,16 +1,22 @@
-# Gestore Tag e Autori per Calibre
+# Gestore Libreria (per librerie Calibre)
 
-App desktop (Qt) per mettere ordine nei tag e negli autori di una libreria
-[Calibre](https://calibre-ebook.com/), senza passare dal browser.
+App desktop (Qt) per sfogliare e tenere in ordine una libreria
+[Calibre](https://calibre-ebook.com/): una versione snella di Calibre per l'uso
+di tutti i giorni, che lavora sulla stessa libreria. Calibre deve restare
+installato: l'app usa il suo codice per leggere e scrivere la libreria.
 
 ## Funzioni
 
+- **Biblioteca**: elenco dei libri (ultimi aggiunti in alto) con titolo,
+  autori, serie e tag; ricerca su titolo, autori, serie e tag; filtri (senza
+  tag, senza nazione, con un tag scelto). A destra la scheda del libro
+  selezionato con copertina (doppio clic per vederla grande), dati e trama.
+  «Modifica libro…» (o doppio clic) cambia titolo, autori, serie e numero, tag,
+  editore, data, lingua e trama. Aggiunta e rimozione di un tag su più libri.
 - **Tag**: ricerca, numero di libri per tag, rinomina, unione, eliminazione
   (anche dei tag inutilizzati), ricerca di nomi simili, traduzione dei tag
   in inglese (con un dizionario dei tag più comuni, anche quelli di Google Books).
 - **Autori**: rinomina, unione, ordinamento («Cognome, Nome»), nomi simili.
-- **Libri**: elenco filtrabile (senza tag, senza nazione, con un tag scelto),
-  ricerca per titolo o autore, aggiunta e rimozione di un tag su più libri.
 - **Pulizia autori**: correzioni proposte per doppioni (accenti, nome e
   cognome invertiti), «Cognome, Nome», iniziali, punteggiatura, maiuscole.
 - **Nazionalità autori**: aggiunge ai libri il tag con la nazione dell'autore,
@@ -55,7 +61,7 @@ packaging/build-deb.sh
 e si installa con:
 
 ```bash
-sudo apt install ./dist/gestore-calibre_1.2.6_all.deb
+sudo apt install ./dist/gestore-calibre_2.0.0_all.deb
 ```
 
 L'app compare nel menu Ufficio e si avvia anche con il comando

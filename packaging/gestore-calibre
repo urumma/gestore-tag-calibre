@@ -1,14 +1,14 @@
 #!/bin/sh
-# Avvia il Gestore Tag e Autori con il Python e il Qt forniti da Calibre.
+# Avvia il Gestore Libreria con il Python e il Qt forniti da Calibre.
 APP=/usr/share/gestore-calibre/gestore_calibre.py
 for c in calibre-debug /opt/calibre/calibre-debug; do
     if command -v "$c" >/dev/null 2>&1; then
         exec "$c" -e "$APP" -- "$@"
     fi
 done
-MSG="Per usare il Gestore Tag e Autori serve Calibre: installalo da https://calibre-ebook.com/download_linux"
+MSG="Per usare il Gestore Libreria serve Calibre: installalo da https://calibre-ebook.com/download_linux"
 if command -v zenity >/dev/null 2>&1; then
-    zenity --error --title="Gestore Tag e Autori" --text="$MSG"
+    zenity --error --title="Gestore Libreria" --text="$MSG"
 else
     echo "$MSG" >&2
 fi

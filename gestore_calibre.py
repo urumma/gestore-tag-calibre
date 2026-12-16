@@ -6,7 +6,7 @@
 # secondo i termini della GNU General Public License pubblicata dalla Free
 # Software Foundation, versione 3 o (a tua scelta) successiva. È distribuito
 # SENZA ALCUNA GARANZIA. Vedi il file LICENSE.
-"""Gestore Tag e Autori per Calibre.
+"""Gestore Libreria: libri, tag e autori di una libreria Calibre.
 
 App desktop (Qt) per gestire tag e autori di una libreria Calibre e
 aggiungere ai libri il tag con la nazionalità dell'autore (da Wikidata).
@@ -40,10 +40,11 @@ from qt.core import (
     QProcess, QProgressBar, QPushButton, QSizePolicy, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
     QTabWidget, QThread, QTimer, QTranslator, QTreeWidget, QTreeWidgetItem, QUrl,
     QVBoxLayout, QWidget, Qt, pyqtSignal,
+    QDate, QDateEdit, QDoubleSpinBox, QFormLayout, QPixmap, QPlainTextEdit, QTextBrowser,
 )
 
-APP_NAME = 'Gestore Tag e Autori Calibre'
-APP_VERSION = '1.2.6'          # la legge anche packaging/build-deb.sh
+APP_NAME = 'Gestore Libreria'
+APP_VERSION = '2.0.0'          # la legge anche packaging/build-deb.sh
 APP_URL = 'https://github.com/urumma/gestore-tag-calibre'
 CONFIG_DIR = os.path.expanduser('~/.config/gestore-calibre')
 DATA_DIR = os.path.expanduser('~/.local/share/gestore-calibre')
@@ -347,6 +348,51 @@ def find_similar_groups(names, threshold=0.88):
 
 # ---------------------------------------------------------------- libreria
 
+# Campi dei libri che l'app modifica e sa annullare
+BOOK_FIELDS = ('title', 'authors', 'tags', 'series', 'series_index', 'publisher', 'pubdate',
+               'languages', 'comments')
+# ordine di scrittura: la serie prima del suo numero
+EDIT_ORDER = ('title', 'authors', 'series', 'series_index', 'tags', 'publisher', 'pubdate',
+              'languages', 'comments')
+
+
+def local_date(d):
+    """(anno, mese, giorno) nell'ora locale: Calibre salva le date in UTC."""
+    from calibre.utils.date import as_local_time
+    d = as_local_time(d)
+    return d.year, d.month, d.day
+
+
+def make_date(y, m, d):
+    """Mezzogiorno locale: resta lo stesso giorno in qualsiasi fuso orario."""
+    from calibre.utils.date import local_tz
+    return datetime(y, m, d, 12, 0, tzinfo=local_tz)
+
+
+def date_known(d):
+    """Calibre usa l'anno 101 per «data sconosciuta»."""
+    return d is not None and getattr(d, 'year', 101) > 101
+
+
+def field_to_json(field, value):
+    if field in ('authors', 'tags', 'languages'):
+        return list(value or ())
+    if field == 'pubdate':
+        return value.isoformat() if date_known(value) else None
+    if field == 'series_index':
+        return float(value or 1.0)
+    return value or None
+
+
+def field_from_json(field, value):
+    if field in ('authors', 'tags', 'languages'):
+        return tuple(value or ())
+    if field == 'pubdate' and value:
+        from calibre.utils.date import parse_date
+        return parse_date(value)
+    return value
+
+
 class Library:
     def __init__(self, path):
         from calibre.library import db
@@ -406,14 +452,35 @@ class Library:
         return len(changes)
 
     def snapshot(self):
-        """Tag, autori e ordinamenti attuali: servono per poter annullare."""
+        """Dati dei libri e ordinamenti degli autori: servono per poter annullare.
+        I valori sono già in forma salvabile in JSON (vedi field_to_json)."""
         ids = self.cache.all_book_ids()
-        return {
-            'tags': {b: tuple(v or ()) for b, v in self.cache.all_field_for('tags', ids).items()},
-            'authors': {b: tuple(v or ()) for b, v in
-                        self.cache.all_field_for('authors', ids).items()},
-            'sorts': {d['name']: d.get('sort', '') for d in self.cache.author_data().values()},
-        }
+        snap = {f: {b: field_to_json(f, v) for b, v in self.cache.all_field_for(f, ids).items()}
+                for f in BOOK_FIELDS}
+        snap['sorts'] = {d['name']: d.get('sort', '') for d in self.cache.author_data().values()}
+        return snap
+
+    def book_details(self, book_id):
+        """Dati per la scheda del libro (letti solo quando serve)."""
+        c = self.cache
+        get = lambda f: c.field_for(f, book_id)
+        return {'title': get('title') or '', 'authors': tuple(get('authors') or ()),
+                'tags': tuple(get('tags') or ()), 'series': get('series') or '',
+                'series_index': get('series_index') or 1.0,
+                'publisher': get('publisher') or '', 'pubdate': get('pubdate'),
+                'languages': tuple(get('languages') or ()), 'comments': get('comments') or ''}
+
+    def cover_data(self, book_id):
+        try:
+            return self.cache.cover(book_id)
+        except Exception:
+            return None
+
+    def set_book(self, book_id, values):
+        """values: {campo: valore nuovo} solo per i campi cambiati."""
+        for f in EDIT_ORDER:
+            if f in values:
+                self.cache.set_field(f, {book_id: values[f]})
 
     def add_tags(self, book_to_new_tags):
         changes = {}
@@ -2689,6 +2756,17 @@ QTableCornerButton::section { background: #ffffff; border: none; }
 
 QSplitter::handle { background: transparent; width: 10px; }
 
+/* scheda del libro nella Biblioteca */
+QFrame#bookCard { background: #ffffff; border: 1px solid %(rule)s; border-radius: 4px; }
+QLabel#cover {
+    background: %(paper)s; color: #8a96a4; border: 1px solid %(rule)s; font-size: 9pt;
+}
+QLabel#bookInfo { padding-left: 8px; }
+QTextBrowser#blurb {
+    border: none; border-top: 1px solid %(rule)s; background: transparent;
+    font-family: "Noto Serif", "DejaVu Serif", serif; color: #33404d; padding-top: 6px;
+}
+
 QProgressBar {
     background: #dde2e8; border: none; border-radius: 2px; height: 6px; max-height: 6px;
     text-align: center; color: transparent;
@@ -2807,9 +2885,179 @@ def n_libri(n):
     return f'{n} libro' if n == 1 else f'{n} libri'
 
 
+class SortItem(QTableWidgetItem):
+    """Cella che si ordina con una chiave propria (serie e numero, data di aggiunta…)."""
+    def __init__(self, text, key):
+        super().__init__(text)
+        self.key = key
+        self.setFlags(self.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+    def __lt__(self, other):
+        return self.key < getattr(other, 'key', other.text())
+
+
+def series_label(series, index):
+    if not series:
+        return ''
+    n = f'{index:g}' if index is not None else ''
+    return f'{series} {n}'.strip()
+
+
+LANG_NAMES = {'ita': 'Italiano', 'eng': 'Inglese', 'spa': 'Spagnolo', 'fra': 'Francese',
+              'deu': 'Tedesco', 'por': 'Portoghese', 'rus': 'Russo', 'jpn': 'Giapponese',
+              'lat': 'Latino', 'nld': 'Olandese'}
+
+
+def comments_to_text(html):
+    """La trama di Calibre (HTML) come testo semplice, con i paragrafi."""
+    if not html:
+        return ''
+    from qt.core import QTextDocument
+    doc = QTextDocument()
+    doc.setHtml(html)
+    # tra i paragrafi una riga vuota; gli a capo dentro un paragrafo restano singoli
+    text = doc.toPlainText().strip()
+    return re.sub(r'\n+', '\n\n', text).replace('\u2028', '\n')
+
+
+def text_to_comments(text):
+    from html import escape
+    paras = [p.strip() for p in re.split(r'\n\s*\n', text.strip()) if p.strip()]
+    return ''.join('<p>' + escape(p).replace('\n', '<br>') + '</p>' for p in paras) or None
+
+
+class EditBookDialog(QDialog):
+    """Modifica dei dati di un libro. Alla fine self.changes ha solo i campi cambiati."""
+
+    def __init__(self, parent, lib, book_id):
+        super().__init__(parent)
+        self.setWindowTitle('Modifica libro')
+        self.resize(640, 600)
+        self.changes = {}
+        self.orig = d = lib.book_details(book_id)
+        self.orig_text = comments_to_text(d['comments'])
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self.title = QLineEdit(d['title'])
+        form.addRow('Titolo:', self.title)
+        self.authors = QLineEdit(' & '.join(d['authors']))
+        self.authors.setToolTip('Più autori separati da «&», per esempio: '
+                                'Carlo Fruttero & Franco Lucentini')
+        form.addRow('Autori:', self.authors)
+        srow = QHBoxLayout()
+        self.series = QComboBox()
+        self.series.setEditable(True)
+        self.series.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.series.addItems([''] + sorted((n for n, _ in lib.items('series').values()),
+                                           key=str.lower))
+        self.series.setCurrentText(d['series'])
+        self.series.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+        srow.addWidget(self.series, 1)
+        srow.addWidget(QLabel('numero'))
+        self.index = QDoubleSpinBox()
+        self.index.setDecimals(1)
+        self.index.setRange(0, 9999)
+        self.index.setValue(float(d['series_index'] or 1))
+        srow.addWidget(self.index)
+        form.addRow('Serie:', srow)
+        self.tags = QLineEdit(', '.join(d['tags']))
+        self.tags.setToolTip('Tag separati da virgole')
+        form.addRow('Tag:', self.tags)
+        self.publisher = QComboBox()
+        self.publisher.setEditable(True)
+        self.publisher.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.publisher.addItems([''] + sorted((n for n, _ in lib.items('publisher').values()),
+                                              key=str.lower))
+        self.publisher.setCurrentText(d['publisher'])
+        self.publisher.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+        form.addRow('Editore:', self.publisher)
+        drow = QHBoxLayout()
+        self.date = QDateEdit()
+        self.date.setDisplayFormat('dd/MM/yyyy')
+        self.date.setCalendarPopup(True)
+        self.no_date = QCheckBox('sconosciuta')
+        if date_known(d['pubdate']):
+            self.date.setDate(QDate(*local_date(d['pubdate'])))
+        else:
+            self.date.setDate(QDate.currentDate())
+            self.no_date.setChecked(True)
+        self.date.setEnabled(not self.no_date.isChecked())
+        self.no_date.toggled.connect(lambda on: self.date.setEnabled(not on))
+        drow.addWidget(self.date)
+        drow.addWidget(self.no_date)
+        drow.addStretch()
+        form.addRow('Pubblicazione:', drow)
+        self.lang = QComboBox()
+        codes = list(LANG_NAMES) + [c for c in d['languages'] if c not in LANG_NAMES]
+        self.lang.addItem('(nessuna)', '')
+        for c in codes:
+            self.lang.addItem(LANG_NAMES.get(c, c), c)
+        if d['languages']:
+            self.lang.setCurrentIndex(self.lang.findData(d['languages'][0]))
+        form.addRow('Lingua:', self.lang)
+        lay.addLayout(form)
+        lay.addWidget(QLabel('Trama:'))
+        self.blurb = QPlainTextEdit(self.orig_text)
+        self.blurb.setToolTip('Una riga vuota separa i paragrafi. Se la modifichi, grassetti '
+                              'e corsivi della trama originale si perdono.')
+        lay.addWidget(self.blurb, 1)
+        bb = QDialogButtonBox()
+        ok = bb.addButton('Salva', QDialogButtonBox.ButtonRole.AcceptRole)
+        ok.setObjectName('primary')
+        bb.addButton('Annulla', QDialogButtonBox.ButtonRole.RejectRole)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def accept(self):
+        d, ch = self.orig, {}
+        title = ' '.join(self.title.text().split())
+        authors = tuple(a for a in (' '.join(x.split()) for x in
+                                    self.authors.text().split('&')) if a)
+        if not title or not authors:
+            QMessageBox.warning(self, 'Modifica libro', 'Servono il titolo e almeno un autore.')
+            return
+        if title != d['title']:
+            ch['title'] = title
+        if authors != d['authors']:
+            ch['authors'] = authors
+        series = ' '.join(self.series.currentText().split())
+        if series != d['series']:
+            ch['series'] = series or None
+        if series and float(self.index.value()) != float(d['series_index'] or 1):
+            ch['series_index'] = float(self.index.value())
+        seen, tags = set(), []
+        for t in (' '.join(x.split()) for x in self.tags.text().split(',')):
+            if t and t.lower() not in seen:
+                seen.add(t.lower())
+                tags.append(t)
+        if set(tags) != set(d['tags']):
+            ch['tags'] = tuple(tags)
+        pub = ' '.join(self.publisher.currentText().split())
+        if pub != d['publisher']:
+            ch['publisher'] = pub or None
+        if self.no_date.isChecked():
+            if date_known(d['pubdate']):
+                ch['pubdate'] = None
+        else:
+            q = self.date.date()
+            old = d['pubdate']
+            if not date_known(old) or local_date(old) != (q.year(), q.month(), q.day()):
+                ch['pubdate'] = make_date(q.year(), q.month(), q.day())
+        code = self.lang.currentData()
+        if (code or None) != (d['languages'][0] if d['languages'] else None):
+            ch['languages'] = (code,) if code else ()
+        text = self.blurb.toPlainText().strip()
+        if text != self.orig_text:
+            ch['comments'] = text_to_comments(text)
+        self.changes = ch
+        super().accept()
+
+
 class BooksTab(QWidget):
-    """Elenco dei libri: filtri, selezione multipla, aggiunta e rimozione di tag."""
-    COL_TITLE, COL_AUTHORS, COL_TAGS = range(3)
+    """Biblioteca: elenco dei libri con copertina e scheda, modifica dei dati, tag."""
+    COL_TITLE, COL_AUTHORS, COL_SERIES, COL_TAGS = range(4)
     SHOW = ['Tutti i libri', 'Libri senza tag', 'Libri senza tag di nazione',
             'Libri con un solo tag']
 
@@ -2817,10 +3065,13 @@ class BooksTab(QWidget):
         super().__init__()
         self.win = win
         self.books = {}   # id -> (titolo, autori, tag)
+        self.series = {}
+        self.card_book = None
+        self._cover_bytes = None
         lay = QVBoxLayout(self)
         opts = QHBoxLayout()
         self.search = QLineEdit()
-        self.search.setPlaceholderText('Cerca per titolo o autore…')
+        self.search.setPlaceholderText('Cerca per titolo, autore, serie o tag…')
         self.search.textChanged.connect(self.apply_filter)
         opts.addWidget(self.search, 2)
         opts.addWidget(QLabel('Mostra:'))
@@ -2846,34 +3097,66 @@ class BooksTab(QWidget):
 
         split = QSplitter()
         self.table = QTableWidget()
-        self.table.setColumnCount(3)
-        self.table.setHorizontalHeaderLabels(['Titolo', 'Autori', 'Tag'])
+        self.table.setColumnCount(4)
+        self.table.setHorizontalHeaderLabels(['Titolo', 'Autori', 'Serie', 'Tag'])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         h = self.table.horizontalHeader()
         h.setSectionResizeMode(self.COL_TAGS, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(self.COL_TITLE, 340)
-        self.table.setColumnWidth(self.COL_AUTHORS, 200)
+        self.table.setColumnWidth(self.COL_TITLE, 300)
+        self.table.setColumnWidth(self.COL_AUTHORS, 180)
+        self.table.setColumnWidth(self.COL_SERIES, 150)
         self.table.itemSelectionChanged.connect(self.show_selection)
+        self.table.itemDoubleClicked.connect(lambda _: self.edit_book())
         split.addWidget(self.table)
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
+        # scheda del libro selezionato: copertina e dati
+        self.card = QFrame()
+        self.card.setObjectName('bookCard')
+        cl = QVBoxLayout(self.card)
+        cl.setContentsMargins(12, 12, 12, 12)
+        top = QHBoxLayout()
+        self.cover = QLabel()
+        self.cover.setObjectName('cover')
+        self.cover.setFixedSize(140, 210)
+        self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cover.setToolTip('Doppio clic per vederla grande')
+        self.cover.mouseDoubleClickEvent = lambda e: self.show_cover()
+        top.addWidget(self.cover, 0, Qt.AlignmentFlag.AlignTop)
+        self.info = QLabel()
+        self.info.setObjectName('bookInfo')
+        self.info.setWordWrap(True)
+        self.info.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.info.setTextFormat(Qt.TextFormat.RichText)
+        top.addWidget(self.info, 1)
+        cl.addLayout(top)
+        self.blurb = QTextBrowser()
+        self.blurb.setObjectName('blurb')
+        self.blurb.setOpenExternalLinks(True)
+        cl.addWidget(self.blurb, 1)
+        rl.addWidget(self.card, 3)
         self.sel_label = QLabel('Tag dei libri selezionati')
         self.sel_label.setObjectName('section')
         rl.addWidget(self.sel_label)
         self.sel_tags = QListWidget()
-        rl.addWidget(self.sel_tags)
+        rl.addWidget(self.sel_tags, 1)
         split.addWidget(right)
-        split.setSizes([860, 300])
+        split.setSizes([800, 420])
         lay.addWidget(split, 1)
 
         row = QHBoxLayout()
         b = QPushButton('Seleziona tutti i visibili')
         b.clicked.connect(self.select_visible)
         row.addWidget(b)
+        self.edit_btn = QPushButton('Modifica libro…')
+        self.edit_btn.setToolTip('Titolo, autori, serie, tag, editore, data, lingua e trama '
+                                 '(anche con doppio clic sul libro)')
+        self.edit_btn.clicked.connect(self.edit_book)
+        row.addWidget(self.edit_btn)
         row.addStretch()
         self.count_label = QLabel()
         self.count_label.setObjectName('status')
@@ -2893,13 +3176,19 @@ class BooksTab(QWidget):
         selected = set(self.selected_ids())
         lib = self.win.lib
         self.books = {}
+        self.series = {}     # id -> (serie, numero)
+        added = {}
         if lib:
             ids = lib.cache.all_book_ids()
             titles = lib.cache.all_field_for('title', ids)
             authors = lib.cache.all_field_for('authors', ids)
             tags = lib.cache.all_field_for('tags', ids)
+            series = lib.cache.all_field_for('series', ids)
+            sidx = lib.cache.all_field_for('series_index', ids)
+            added = lib.cache.all_field_for('timestamp', ids)
             self.books = {b: (titles.get(b) or '', tuple(authors.get(b) or ()),
                               tuple(tags.get(b) or ())) for b in ids}
+            self.series = {b: (series.get(b) or '', sidx.get(b)) for b in ids}
         cur = self.tag_combo.currentText()
         self.tag_combo.blockSignals(True)
         self.tag_combo.clear()
@@ -2910,15 +3199,25 @@ class BooksTab(QWidget):
         self.tag_combo.setCurrentIndex(max(i, 0))
         self.tag_combo.blockSignals(False)
         t = self.table
+        first = not t.rowCount()
         t.setSortingEnabled(False)
         t.setRowCount(len(self.books))
-        for r, (b, (title, auth, tg)) in enumerate(
-                sorted(self.books.items(), key=lambda x: x[1][0].lower())):
-            t.setItem(r, self.COL_TITLE, text_item(title, data=b))
+        # di base gli ultimi aggiunti in alto; clic sull'intestazione per altri ordini
+        order = sorted(self.books, key=lambda b: (added.get(b) is not None, added.get(b), b),
+                       reverse=True)
+        for r, b in enumerate(order):
+            title, auth, tg = self.books[b]
+            t.setItem(r, self.COL_TITLE, SortItem(title, title.lower()))
+            t.item(r, self.COL_TITLE).setData(Qt.ItemDataRole.UserRole, b)
             t.setItem(r, self.COL_AUTHORS, text_item(', '.join(auth)))
+            ser, idx = self.series[b]
+            t.setItem(r, self.COL_SERIES, SortItem(series_label(ser, idx),
+                                                   (not ser, ser.lower(), idx or 0)))
             tags_it = text_item(', '.join(sorted(tg, key=str.lower)))
             tags_it.setToolTip('\n'.join(sorted(tg, key=str.lower)))
             t.setItem(r, self.COL_TAGS, tags_it)
+        if first:
+            t.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         t.setSortingEnabled(True)
         self.apply_filter()
         if selected:
@@ -2959,7 +3258,7 @@ class BooksTab(QWidget):
             title, auth, tg = self.books[b]
             ok = True
             if q:
-                hay = norm_key(title + ' ' + ' '.join(auth))
+                hay = norm_key(' '.join((title, ' '.join(auth), self.series[b][0], ' '.join(tg))))
                 ok = all(w in hay for w in q.split())
             if ok and mode == 1:
                 ok = not tg
@@ -3001,6 +3300,7 @@ class BooksTab(QWidget):
 
     def show_selection(self):
         ids = self.selected_ids()
+        self.show_card(ids[0] if len(ids) == 1 else None, len(ids))
         self.sel_tags.clear()
         counts = self.tag_counts(ids)
         for t, c in sorted(counts.items(), key=lambda x: (-x[1], x[0].lower())):
@@ -3010,6 +3310,81 @@ class BooksTab(QWidget):
                                else 'Seleziona uno o più libri (Ctrl o Maiusc + clic)')
         self.count_label.setText(self.count_label.text().split('  •  ')[0]
                                  + f'  •  selezionati: {len(ids)}')
+
+    # -- scheda del libro
+    def show_card(self, book_id, n_selected=0):
+        from html import escape
+        lib = self.win.lib
+        self.card_book = book_id
+        self._cover_bytes = None
+        if book_id is None or not lib:
+            self.cover.clear()
+            self.cover.setText('')
+            self.info.setText('<p style="color:#6a7685">' + (
+                f'{n_selected} libri selezionati: i loro tag sono qui sotto.' if n_selected
+                else 'Seleziona un libro per vedere copertina, dati e trama.<br><br>'
+                     'Doppio clic su un libro per modificarne i dati.') + '</p>')
+            self.blurb.clear()
+            self.blurb.setVisible(False)
+            return
+        d = lib.book_details(book_id)
+        data = lib.cover_data(book_id)
+        pix = QPixmap()
+        if data and pix.loadFromData(data):
+            self._cover_bytes = data
+            self.cover.setPixmap(pix.scaled(self.cover.size(),
+                                            Qt.AspectRatioMode.KeepAspectRatio,
+                                            Qt.TransformationMode.SmoothTransformation))
+        else:
+            self.cover.clear()
+            self.cover.setText('Nessuna\ncopertina')
+        rows = [f'<p style="font-size:12pt; font-weight:600; margin:0 0 4px 0">'
+                f'{escape(d["title"])}</p>',
+                f'<p style="margin:0 0 8px 0">{escape(", ".join(d["authors"]))}</p>']
+        facts = []
+        if d['series']:
+            facts.append(('Serie', series_label(d['series'], d['series_index'])))
+        if d['publisher']:
+            facts.append(('Editore', d['publisher']))
+        if date_known(d['pubdate']):
+            facts.append(('Anno', str(local_date(d['pubdate'])[0])))
+        if d['languages']:
+            facts.append(('Lingua', ', '.join(LANG_NAMES.get(x, x) for x in d['languages'])))
+        rows += [f'<p style="margin:0; color:#5d6978">{k}: <span style="color:#26323f">'
+                 f'{escape(v)}</span></p>' for k, v in facts]
+        self.info.setText(''.join(rows))
+        self.blurb.setHtml(d['comments'] or '<p style="color:#6a7685">Nessuna trama.</p>')
+        self.blurb.setVisible(True)
+
+    def show_cover(self):
+        if not self._cover_bytes:
+            return
+        pix = QPixmap()
+        pix.loadFromData(self._cover_bytes)
+        d = QDialog(self)
+        d.setWindowTitle(self.books.get(self.card_book, ('Copertina',))[0])
+        lay = QVBoxLayout(d)
+        lbl = QLabel()
+        avail = self.screen().availableGeometry() if self.screen() else None
+        h = min(pix.height(), (avail.height() - 120) if avail else 640)
+        lbl.setPixmap(pix.scaledToHeight(h, Qt.TransformationMode.SmoothTransformation))
+        lay.addWidget(lbl)
+        d.exec()
+
+    def edit_book(self):
+        ids = self.selected_ids()
+        if len(ids) != 1:
+            QMessageBox.information(self, 'Modifica libro', 'Seleziona un solo libro '
+                                    '(per i tag di più libri usa «Aggiungi tag» e «Togli tag»).')
+            return
+        if self.win.read_only():
+            return
+        b = ids[0]
+        d = EditBookDialog(self, self.win.lib, b)
+        if d.exec() != QDialog.DialogCode.Accepted or not d.changes:
+            return
+        title = d.changes.get('title', self.books[b][0])
+        self.win.write(lambda lib: lib.set_book(b, d.changes), f'Libro: modificato «{title}»')
 
     # -- azioni
     def add_tag(self):
@@ -3063,6 +3438,7 @@ class BooksTab(QWidget):
     def set_writable(self, ok):
         self.add_btn.setEnabled(ok)
         self.remove_btn.setEnabled(ok)
+        self.edit_btn.setEnabled(ok)
 
 
 class MainWindow(QMainWindow):
@@ -3094,7 +3470,7 @@ class MainWindow(QMainWindow):
         top.addWidget(logo)
         titles = QVBoxLayout()
         titles.setSpacing(0)
-        t = QLabel('Gestore Tag e Autori')
+        t = QLabel('Gestore Libreria')
         t.setObjectName('title')
         titles.addWidget(t)
         self.lib_label = QLabel()
@@ -3180,9 +3556,9 @@ class MainWindow(QMainWindow):
         self.nat_tab = NationalityTab(self)
         self.clean_tab = AuthorCleanupTab(self)
         self.books_tab = BooksTab(self)
+        self.tabs.addTab(self.books_tab, 'Biblioteca')
         self.tabs.addTab(self.tags_tab, 'Tag')
         self.tabs.addTab(self.authors_tab, 'Autori')
-        self.tabs.addTab(self.books_tab, 'Libri')
         self.tabs.addTab(self.clean_tab, 'Pulizia autori')
         self.tabs.addTab(self.nat_tab, 'Nazionalità autori')
         lay.addWidget(self.tabs)
@@ -3673,11 +4049,10 @@ class MainWindow(QMainWindow):
             after = before
         QApplication.restoreOverrideCursor()
         books = {}
-        for field in ('tags', 'authors'):
-            for bid, old in before[field].items():
-                new = after[field].get(bid)
-                if new is not None and new != old:
-                    books.setdefault(str(bid), {})[field] = [list(old), list(new)]
+        for field in BOOK_FIELDS:
+            for bid, old in before.get(field, {}).items():
+                if bid in after.get(field, {}) and after[field][bid] != old:
+                    books.setdefault(str(bid), {})[field] = [old, after[field][bid]]
         sorts = {n: [old, after['sorts'][n]] for n, old in before['sorts'].items()
                  if n in after['sorts'] and after['sorts'][n] != old}
         # ordinamenti dei nomi spariti (rinominati o uniti): servono ad Annulla
@@ -3722,7 +4097,8 @@ class MainWindow(QMainWindow):
         try:
             cache = self.lib.cache
             existing = set(cache.all_book_ids())
-            for field in ('authors', 'tags'):
+            gone = set()
+            for field in EDIT_ORDER:
                 changes = {}
                 for sbid, fields in rec['books'].items():
                     bid = int(sbid)
@@ -3730,15 +4106,16 @@ class MainWindow(QMainWindow):
                         continue
                     old, new = fields[field]
                     if bid not in existing:
-                        skipped += 1
+                        gone.add(bid)
                         continue
-                    cur = list(cache.field_for(field, bid) or ())
+                    cur = field_to_json(field, cache.field_for(field, bid))
                     if cur == new:
-                        changes[bid] = tuple(old)
+                        changes[bid] = field_from_json(field, old)
                     elif cur != old:
                         skipped += 1   # cambiato da altri dopo la modifica: non tocco
                 if changes:
                     cache.set_field(field, changes)
+            skipped += len(gone)
             fix = {}
             for name, (old, new) in rec.get('sorts', {}).items():
                 aid = cache.get_item_id('authors', name)
@@ -3791,10 +4168,11 @@ class MainWindow(QMainWindow):
         icon.setAlignment(Qt.AlignmentFlag.AlignTop)
         top.addWidget(icon)
         text = QLabel(
-            f'<h3>Gestore Tag e Autori</h3>'
+            f'<h3>Gestore Libreria</h3>'
             f'<p><b>Versione {APP_VERSION}</b> ({escape(how)})<br>'
             f'Calibre {escape(calibre_version)}</p>'
-            '<p>Gestisce tag, autori e nazionalità dei libri di una libreria Calibre.</p>'
+            '<p>Gestisce i libri di una libreria Calibre: copertine, dati, tag, autori e '
+            'nazionalità.</p>'
             f'<p>Software libero, licenza GNU GPL v3 o successiva.<br>'
             f'<a href="{APP_URL}">Pagina del progetto</a> · '
             f'<a href="{APP_URL}/releases">Nuove versioni</a></p>'

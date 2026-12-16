@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Gestore Tag e Autori Calibre
-Comment=Gestisce tag, autori e nazionalità dei libri di Calibre
+Name=Gestore Libreria
+Comment=Sfoglia e gestisce i libri di Calibre: copertine, dati, tag, autori e nazionalità
 Exec=gestore-calibre
 Icon=gestore-calibre
 Terminal=false
